@@ -1,0 +1,110 @@
+# Ledger Rules
+
+The accounting rules this ledger follows, and where each one is enforced.
+Every balance and every test in the project follows from these rules.
+
+## 1. Money
+
+- Amounts are whole numbers in **minor units** (cents for USD): `10000` means $100.00.
+- Amounts are stored as `BIGINT` and handled as `long` in Java. Floating point is never used.
+- Every account has one currency (ISO 4217 code, for example `USD`). A transaction uses one
+  currency, and every account in it must hold that currency.
+
+## 2. Account types and normal balances
+
+Each account has a type. The type decides its **normal balance**: the side that increases it.
+
+| Type | What it represents (platform's point of view) | Normal balance | A debit… | A credit… |
+| --- | --- | --- | --- | --- |
+| `ASSET` | What the platform owns, e.g. cash at its bank | Debit | increases it | decreases it |
+| `EXPENSE` | Costs the platform pays, e.g. card network fees | Debit | increases it | decreases it |
+| `LIABILITY` | What the platform owes, e.g. customer wallets | Credit | decreases it | increases it |
+| `EQUITY` | Owners' stake in the platform | Credit | decreases it | increases it |
+| `REVENUE` | What the platform earns, e.g. fees | Credit | decreases it | increases it |
+
+Rule of thumb, from *Assets = Liabilities + Equity*: assets and expenses grow with debits;
+liabilities, equity and revenue grow with credits.
+
+**Stored balance.** `accounts.balance` is kept on the account's normal side, so a positive
+balance is the usual state for every type. An entry on the normal side adds its amount; an
+entry on the other side subtracts it.
+
+*Enforced in:* `AccountType.balanceChange()`.
+
+## 3. Transactions and entries
+
+A **transaction** is one movement of money. It is made of **entries** (postings), each a debit
+or a credit of a positive amount on one account.
+
+1. A transaction has at least two entries.
+2. Every entry amount is greater than zero.
+3. Total debits = total credits.
+4. All entries share the transaction's currency.
+5. The transaction, its entries and all balance changes commit together or not at all.
+
+*Enforced in:* `LedgerPoster` (all five rules), Postgres `CHECK` constraints (positive amounts,
+valid directions), and the deferred `entries_balanced` trigger, which re-checks rule 3 at
+`COMMIT` even if the application is bypassed.
+
+## 4. Entries are immutable
+
+- An entry is never updated or deleted.
+- A mistake is corrected with a **new** transaction (a reversal or a refund) that points back to
+  the original. Planned for a later phase.
+- An account's balance can always be rebuilt from its entries. The stored balance is a cache
+  that must always equal that sum.
+
+*Enforced in:* the `entries_immutable` trigger rejects `UPDATE` and `DELETE` on `entries`.
+The concurrency test checks stored balance = sum of entries.
+
+## 5. Transfers
+
+A transfer is a two-entry transaction:
+
+| Entry | Account | Direction |
+| --- | --- | --- |
+| 1 | `fromAccountId` | **Debit** |
+| 2 | `toAccountId` | **Credit** |
+
+The same rule covers every kind of money movement. What changes is the account types involved:
+
+| Event | From (debited) | To (credited) | Effect |
+| --- | --- | --- | --- |
+| Alice tops up $100 | Platform cash (asset) | Alice wallet (liability) | Platform holds $100 more and owes Alice $100 more |
+| Alice pays Bob $25 | Alice wallet (liability) | Bob wallet (liability) | Platform owes Alice $25 less and Bob $25 more |
+| Bob withdraws $10 to his bank | Bob wallet (liability) | Platform cash (asset) | Platform owes Bob $10 less and holds $10 less |
+
+Rejected transfers:
+- The same account on both sides (`SAME_ACCOUNT`).
+- Accounts in a different currency from the transfer (`CURRENCY_MISMATCH`).
+- An account that doesn't exist (`ACCOUNT_NOT_FOUND`).
+
+*Enforced in:* `TransferService`, `LedgerPoster`.
+
+## 6. Overdrafts
+
+- An entry that would take an account's balance below zero is rejected with
+  `INSUFFICIENT_FUNDS`, and the whole transaction rolls back.
+- This applies to any account type, whenever an entry decreases its balance. For example, a
+  withdrawal fails if the platform's cash account would go negative.
+- Accounts opened with `allowNegative: true` are exempt (for example, settlement accounts).
+
+*Enforced in:* an atomic conditional update
+(`UPDATE … SET balance = balance + :change WHERE id = :id AND balance + :change >= 0`) and the
+`accounts_balance_non_negative` `CHECK` constraint.
+
+## 7. Money only enters through transactions
+
+- Accounts open with a balance of zero. There is no "set balance" operation.
+- Money enters the system through a transaction from an asset account, such as a top-up from
+  platform cash.
+
+## 8. Concurrency
+
+- Balance updates run as the last step of a transaction, so row locks are held only until `COMMIT`.
+- Within a transaction, balances are updated in ascending account-id order. Every transaction
+  locks accounts in the same order, so two opposite transfers cannot deadlock.
+- Isolation level is Postgres's default, Read Committed. The conditional update re-checks the
+  latest committed balance, so concurrent debits cannot overdraw an account.
+
+*Enforced in:* `LedgerPoster`. Verified by `ConcurrentTransfersTest`.
