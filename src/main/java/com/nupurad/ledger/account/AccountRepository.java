@@ -58,23 +58,4 @@ public class AccountRepository {
                 .query(ROW_MAPPER)
                 .list();
     }
-
-    /**
-     * Adds {@code change} to the balance in one atomic statement. With
-     * {@code guardAgainstNegative}, the update only happens if the result stays
-     * at or above zero: Postgres locks the row and re-checks the WHERE clause
-     * against the latest committed balance, so two concurrent debits can never
-     * both overdraw the account.
-     *
-     * @return false if the guard stopped the update (insufficient funds)
-     */
-    public boolean applyBalanceChange(UUID id, long change, boolean guardAgainstNegative) {
-        String sql = guardAgainstNegative
-                ? "UPDATE accounts SET balance = balance + :change WHERE id = :id AND balance + :change >= 0"
-                : "UPDATE accounts SET balance = balance + :change WHERE id = :id";
-        return jdbc.sql(sql)
-                .param("change", change)
-                .param("id", id)
-                .update() == 1;
-    }
 }
