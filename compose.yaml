@@ -1,5 +1,4 @@
-# Local stack for development. Phase 1 needs only Postgres;
-# Redis, Kafka, Prometheus and Grafana are added in later phases.
+# Local stack for development. Kafka, Prometheus and Grafana are added in later phases.
 services:
   postgres:
     image: postgres:18
@@ -11,6 +10,15 @@ services:
       - "5433:5432"  # host port 5433 avoids clashing with a locally installed Postgres
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "ledger", "-d", "ledger"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  redis:
+    image: redis:8
+    ports:
+      - "6380:6379"  # host port 6380 avoids clashing with a locally installed Redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10

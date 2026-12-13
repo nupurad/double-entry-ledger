@@ -8,6 +8,13 @@ spring:
     password: ledger
     hikari:
       maximum-pool-size: 20
+  data:
+    redis:
+      host: localhost
+      port: 6380
+      # Fail fast: if Redis is slow or down, requests fall back to Postgres.
+      timeout: 200ms
+      connect-timeout: 500ms
   threads:
     virtual:
       enabled: true
@@ -17,3 +24,8 @@ management:
     web:
       exposure:
         include: health,info
+
+ledger:
+  idempotency:
+    # How long Redis keeps a response for replay. Postgres keeps keys permanently for now.
+    cache-ttl: 24h

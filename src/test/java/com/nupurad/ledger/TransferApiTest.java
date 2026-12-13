@@ -2,30 +2,13 @@ package com.nupurad.ledger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.UUID;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.server.LocalServerPort;
-import org.springframework.context.annotation.Import;
 
-/** Exercises the real HTTP API on a random port, including the error format. */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-@Import(TestcontainersConfiguration.class)
-class TransferApiTest {
-
-    private static final Pattern ID = Pattern.compile("\"id\"\\s*:\\s*\"([0-9a-f-]{36})\"");
-
-    @LocalServerPort
-    private int port;
-
-    private final HttpClient http = HttpClient.newHttpClient();
+/** Exercises the real HTTP API, including the error format. */
+class TransferApiTest extends ApiTest {
 
     @Test
     void topUpTransferAndReadBack() throws Exception {
@@ -40,8 +23,8 @@ class TransferApiTest {
                 location -> assertThat(location).startsWith("/v1/transfers/"));
         assertThat(payment.body()).contains("\"status\":\"POSTED\"");
 
-        assertThat(get("/v1/accounts/" + alice).body()).contains("\"balance\":7500");
-        assertThat(get("/v1/accounts/" + bob).body()).contains("\"balance\":2500");
+        assertThat(balanceOf(alice)).isEqualTo(7_500);
+        assertThat(balanceOf(bob)).isEqualTo(2_500);
         assertThat(get("/v1/transfers/" + idOf(payment.body())).statusCode()).isEqualTo(200);
     }
 
@@ -65,7 +48,7 @@ class TransferApiTest {
 
         HttpResponse<String> response = post("/v1/transfers", """
                 {"fromAccountId":"%s","toAccountId":"%s","amountMinor":-5,"currency":"usd"}
-                """.formatted(alice, bob));
+                """.formatted(alice, bob), "Idempotency-Key", UUID.randomUUID().toString());
 
         assertThat(response.statusCode()).isEqualTo(400);
         assertThat(response.body())
@@ -76,7 +59,8 @@ class TransferApiTest {
 
     @Test
     void malformedJsonReturns400() throws Exception {
-        HttpResponse<String> response = post("/v1/transfers", "{not json");
+        HttpResponse<String> response = post("/v1/transfers", "{not json",
+                "Idempotency-Key", UUID.randomUUID().toString());
 
         assertThat(response.statusCode()).isEqualTo(400);
         assertThat(response.body()).contains("\"code\":\"MALFORMED_REQUEST\"");
@@ -88,41 +72,5 @@ class TransferApiTest {
 
         assertThat(response.statusCode()).isEqualTo(404);
         assertThat(response.body()).contains("\"code\":\"ACCOUNT_NOT_FOUND\"");
-    }
-
-    private String openAccount(String name, String type) throws Exception {
-        HttpResponse<String> response = post("/v1/accounts", """
-                {"name":"%s","type":"%s","currency":"USD"}
-                """.formatted(name, type));
-        assertThat(response.statusCode()).isEqualTo(201);
-        return idOf(response.body());
-    }
-
-    private HttpResponse<String> postTransfer(String from, String to, long amountMinor) throws Exception {
-        return post("/v1/transfers", """
-                {"fromAccountId":"%s","toAccountId":"%s","amountMinor":%d,"currency":"USD"}
-                """.formatted(from, to, amountMinor));
-    }
-
-    private HttpResponse<String> post(String path, String json) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder(uri(path))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(json))
-                .build();
-        return http.send(request, HttpResponse.BodyHandlers.ofString());
-    }
-
-    private HttpResponse<String> get(String path) throws Exception {
-        return http.send(HttpRequest.newBuilder(uri(path)).GET().build(), HttpResponse.BodyHandlers.ofString());
-    }
-
-    private URI uri(String path) {
-        return URI.create("http://localhost:" + port + path);
-    }
-
-    private static String idOf(String json) {
-        Matcher matcher = ID.matcher(json);
-        assertThat(matcher.find()).as("response has an id: %s", json).isTrue();
-        return matcher.group(1);
     }
 }
