@@ -67,16 +67,69 @@ to `TARGET_RPS`, default 1000/s, over 30 s, hold 60 s). Gatling writes an HTML
 report per run to `load-tests/target/gatling/`; watch live in Grafana at
 http://localhost:3000.
 
-Results (fill in from your runs; machine: _e.g. MacBook Air M4, 16 GB_):
+### Results
 
-| Strategy | Wallets | Throughput (transfers/s) | p50 | p99 | Errors |
+MacBook Air M4 (16 GB), Java 26, Postgres 18 and Redis 8 in Docker, connection pool of 20.
+Gatling ran on the same machine. Open-model load: ramp from 10 to the target rate over 30 s, then
+hold it for 60 s. Latencies are end to end, in milliseconds, and include the ramp-up. Errors are
+requests that didn't get a `201`.
+
+**Contention below capacity: 10 wallets, 300 transfers/s.** The fairest comparison of the strategies.
+
+| Strategy | Succeeded | Errors | p50 | p95 | p99 | Max |
+| --- | --- | --- | --- | --- | --- | --- |
+| ATOMIC | 22,650 | 0% | 2 | 10 | 129 | 520 |
+| PESSIMISTIC | 22,650 | 0% | 2 | 17 | 513 | 1,147 |
+| OPTIMISTIC | 21,965 | 3.0% (all `503`) | 2 | 867 | 1,472 | 2,726 |
+
+**Low contention: 1,000 wallets, 1,000 transfers/s**
+
+| Strategy | Succeeded | Errors | p50 | p95 | p99 | Max |
+| --- | --- | --- | --- | --- | --- | --- |
+| ATOMIC (run 1) | 75,150 | 0% | 2 | 20 | 551 | 1,267 |
+| ATOMIC (run 2) | 75,150 | 0% | 2 | 59 | 754 | 1,737 |
+| PESSIMISTIC | 75,150 | 0% | 2 | 18 | 77 | 240 |
+| OPTIMISTIC | 75,150 | 0% | 2 | 8 | 55 | 308 |
+
+**Overload: 10 wallets, 1,000 transfers/s**
+
+| Strategy | Succeeded | Errors | p50 | p95 | p99 |
 | --- | --- | --- | --- | --- | --- |
-| ATOMIC | 1000 | | | | |
-| PESSIMISTIC | 1000 | | | | |
-| OPTIMISTIC | 1000 | | | | |
-| ATOMIC | 10 | | | | |
-| PESSIMISTIC | 10 | | | | |
-| OPTIMISTIC | 10 | | | | |
+| ATOMIC | 46,907 | 37.6% | 9,147 | 29,089 | 30,093 |
+| PESSIMISTIC | 67,101 | 10.7% | 1,463 | 16,804 | 17,110 |
+| OPTIMISTIC | 31,630 | 57.9% | 2,657 | 29,119 | 30,879 |
+
+### What the numbers show
+
+- **Under real contention, ATOMIC wins.** At 300 transfers/s across 10 wallets it had zero errors
+  and the best tail (p99 129 ms). Its row lock lasts one statement. PESSIMISTIC holds its locks
+  across a round trip to Java, so its tail is about 4x worse (p99 513 ms). OPTIMISTIC loses version
+  races, retries with backoff while holding a connection, and gave up on 3% of transfers (`503`,
+  safe to retry); its p95 is close to a second.
+- **At low contention the strategies are close.** All three handled 1,000 transfers/s with zero
+  errors and a 2 ms median. ATOMIC showed a worse p99 in both runs (551 and 754 ms). ATOMIC also
+  ran first in both runs, so this may be an ordering effect; re-running with the order reversed
+  (`STRATEGIES="OPTIMISTIC PESSIMISTIC ATOMIC"`) would settle it.
+- **Past capacity, every strategy collapses.** At 1,000 transfers/s on 10 wallets, thousands of
+  requests queued for the 20 database connections and failed after the 30 s pool timeout (`500`),
+  and the server's accept queue overflowed. OPTIMISTIC degraded worst (58% errors), since retries
+  multiply the load exactly when the system is saturated. Overload numbers show how a system fails,
+  not which strategy is faster.
+- **Correctness held in every run:** no lost updates, overdrafts or deadlocks. Every failure was a
+  timeout, a `503`, or a dropped connection, never a wrong balance.
+- **The hot-account problem is real and measurable** (see the overload rows). Phase 4 addresses it
+  with sharded sub-balances.
+
+Every run, including the raw percentiles, is in
+[`docs/benchmarks/results.csv`](docs/benchmarks/results.csv).
+
+To reproduce:
+
+```bash
+ACCOUNTS=10 TARGET_RPS=300 ./scripts/benchmark.sh      # contention below capacity
+./scripts/benchmark.sh                                 # low contention
+ACCOUNTS=10 ./scripts/benchmark.sh                     # overload
+```
 
 ## Run it
 
@@ -137,4 +190,5 @@ src/main/resources/db/migration   Flyway SQL migrations
 load-tests/                        Gatling load tests (standalone Maven project)
 observability/                     Prometheus config and the Grafana dashboard
 scripts/benchmark.sh               Benchmarks every strategy on a fresh database
+docs/benchmarks/                   Benchmark results (results.csv) and the exporter
 ```
