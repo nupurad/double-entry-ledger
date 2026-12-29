@@ -4,10 +4,11 @@ A payments ledger in Java 25 and Spring Boot 4: money moves only through
 balanced double-entry transactions, stays correct under heavy concurrency, and
 every claim is backed by a test or a benchmark.
 
-> **Status: Phase 3.** A correct, concurrency-safe ledger core (Phase 1),
-> idempotent transfers backed by Postgres and Redis (Phase 2), and three
-> interchangeable locking strategies with load tests and live dashboards to
-> compare them (Phase 3). Hot-account optimizations and Kafka come next.
+> **Status: Phase 4.** A correct, concurrency-safe ledger core (Phase 1),
+> idempotent transfers backed by Postgres and Redis (Phase 2), three
+> interchangeable locking strategies with load tests and dashboards (Phase 3),
+> and hot-account sharding plus a ledger-wide invariant checker (Phase 4).
+> Kafka comes next.
 
 ## What it guarantees
 
@@ -20,6 +21,8 @@ every claim is backed by a test or a benchmark.
 | Stored balance = sum of entries | Verified by the concurrency test after 200 simultaneous transfers |
 | A retried transfer never moves money twice | Idempotency key claimed in the same database transaction as the transfer |
 | A retry gets exactly the first response | Response stored per key (successes and 4xx errors) and replayed byte for byte |
+| One busy account doesn't serialize everything | Its balance is split across N rows, so concurrent credits take different locks |
+| The whole ledger still adds up | `POST /admin/invariants/check` re-derives every balance from the entries in one consistent snapshot |
 
 ## Design decisions
 
@@ -37,6 +40,12 @@ every claim is backed by a test or a benchmark.
   the money movement but still stores the error for replay. Two requests with
   the same key at once: the second waits for the first, then replays its
   response. If Redis is down, requests fall back to Postgres.
+- **Hot accounts are sharded, not special-cased.** A busy account's balance lives
+  in N rows instead of one, so concurrent credits rarely collide. Debits try one
+  shard and fall back to draining several, so a payment is never rejected for
+  money the account holds. Everything else about the account is unchanged.
+- **The entries are the only source of truth.** Stored balances are a cache, and
+  the invariant checker exists to prove the cache never silently diverges.
 - **Money only enters through transactions.** Accounts open at zero. A top-up is
   a transfer from a platform cash account (an asset) to a customer wallet (a liability).
 
@@ -54,6 +63,106 @@ The same correctness tests run against all three; pick one at startup with
 All three update accounts in one global order, so opposite transfers can't
 deadlock. `PESSIMISTIC` uses `FOR NO KEY UPDATE` because `FOR UPDATE` conflicts
 with the `KEY SHARE` lock that each new entry's foreign key takes on its account.
+
+## Hot accounts
+
+When most payments land on one merchant, every transfer queues on that single
+row and adding servers doesn't help. The fix is to split the account's balance
+across several rows:
+
+```bash
+# Open an account already sharded
+curl -s -X POST localhost:8080/v1/accounts -H 'Content-Type: application/json' \
+  -d '{"name":"Big merchant","type":"LIABILITY","currency":"USD","shardCount":16}'
+
+# Or split an existing account that has become busy
+curl -s -X POST localhost:8080/v1/accounts/<id>/shards -H 'Content-Type: application/json' \
+  -d '{"shardCount":16}'
+```
+
+Nothing else changes: `GET /v1/accounts/{id}` still returns one balance (the sum
+of the shards), and transfers in and out work exactly as before.
+
+| Operation | On a sharded account |
+| --- | --- |
+| Credit | Goes to a shard chosen at random: concurrent credits take different row locks |
+| Debit | Tries one random shard; if that shard is short, locks the shards in order and takes from as many as needed |
+| Read | Sums the shard rows, so the balance is always exact |
+| Overdraft | Still impossible: the drain path checks the total before taking anything |
+
+Measure the difference:
+
+```bash
+./scripts/hot-account-benchmark.sh                                  # 500/s, 80% to the merchant
+STRATEGY=PESSIMISTIC HOT_RATIO=1.0 TARGET_RPS=800 \
+  ./scripts/hot-account-benchmark.sh                                # longer lock hold, all traffic on one account
+```
+
+### Results: sharding only pays when the row is actually the bottleneck
+
+MacBook Air M4 (16 GB), ATOMIC strategy, 1,000 paying wallets, 80% of transfers
+crediting one merchant, ramping to 500/s then holding 60 s.
+
+| Merchant layout | Sent | Errors | p50 | p95 | p99 | Max |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 row | 37,650 | 0 | 2 | 3 | 52 | 693 |
+| 16 shards | 37,650 | 0 | 2 | 4 | 58 | 453 |
+
+**Sharding changed nothing here, and that is the point.** About 335 writes/s
+landed on the merchant's row. Under ATOMIC the row is locked for one statement
+plus the commit, on the order of a millisecond, so one row absorbs far more
+than that. The row was never the bottleneck, so splitting it had nothing to fix
+— the small p99 difference is run-to-run noise.
+
+Sharding earns its keep when the lock is held longer or the rate is higher:
+under PESSIMISTIC the row stays locked across a round trip to the application,
+and the overload runs in the benchmarks below show what a contended row costs
+once it does saturate. The lesson is the ordinary one: measure first, and keep
+the optimization behind a flag so it can be turned on for the accounts that
+need it.
+
+Both runs passed the invariant check afterwards (`"holds": true`, zero drift).
+
+## Proving the books add up
+
+```bash
+curl -s -X POST localhost:8080/admin/invariants/check | python3 -m json.tool
+```
+
+Returns `200` when the ledger holds and `409` when it does not, with the detail
+either way. It checks four things:
+
+1. Total debits equal total credits across every entry ever written.
+2. Every individual transaction's debits equal its credits.
+3. Every account's stored balance equals the sum of its entries (for a sharded
+   account, the sum of its shards).
+4. Every sharded account still has all of its shard rows.
+
+The check runs in one `REPEATABLE READ` transaction, so it reads a single
+consistent snapshot. Without that, a transfer committing between two of its
+queries would look like drift. It takes no locks, so transfers keep running.
+
+```bash
+./scripts/invariant-run.sh            # ~1M transfers, then check the books
+TRANSFERS=100000 ./scripts/invariant-run.sh
+```
+
+Measured on a MacBook Air M4 (16 GB), ATOMIC strategy, 1,000 wallets at 1,000
+transfers/s:
+
+| | |
+| --- | --- |
+| Transfers sent | 115,150 |
+| Failed | 0 |
+| Transactions checked | 116,150 |
+| Entries checked | 232,300 |
+| Total debits | 1,000,005,812,355 cents |
+| Total credits | 1,000,005,812,355 cents |
+| Accounts with drift | 0 |
+| Check duration | 371 ms |
+
+Every account's stored balance matched the sum of its entries, and the full
+check over 232,300 entries took under half a second.
 
 ## Benchmarks
 
@@ -165,8 +274,10 @@ curl -s localhost:8080/v1/accounts/<alice-id>
 | --- | --- | --- |
 | `POST` | `/v1/accounts` | Open an account |
 | `GET` | `/v1/accounts/{id}` | Account details and balance |
+| `POST` | `/v1/accounts/{id}/shards` | Split a hot account's balance across N rows |
 | `POST` | `/v1/transfers` | Move money: debit `fromAccountId`, credit `toAccountId`. Requires `Idempotency-Key` |
 | `GET` | `/v1/transfers/{id}` | A transfer and its entries |
+| `POST` | `/admin/invariants/check` | Re-derive every balance from the entries; 200 if the ledger holds, 409 if not |
 | `GET` | `/actuator/health` | Health check |
 | `GET` | `/actuator/prometheus` | Metrics for Prometheus |
 
@@ -174,7 +285,7 @@ Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem responses
 with a machine-readable `code`: `INSUFFICIENT_FUNDS`, `CURRENCY_MISMATCH`,
 `SAME_ACCOUNT`, `ACCOUNT_NOT_FOUND`, `TRANSACTION_NOT_FOUND`,
 `VALIDATION_FAILED`, `MALFORMED_REQUEST`, `IDEMPOTENCY_KEY_REQUIRED`,
-`INVALID_IDEMPOTENCY_KEY`, `IDEMPOTENCY_KEY_REUSED`, and `CONCURRENCY_CONFLICT`
+`INVALID_IDEMPOTENCY_KEY`, `IDEMPOTENCY_KEY_REUSED`, `ACCOUNT_ALREADY_SHARDED`, and `CONCURRENCY_CONFLICT`
 (503 with `Retry-After`; safe to retry with the same key).
 
 ## Project layout
@@ -183,6 +294,7 @@ with a machine-readable `code`: `INSUFFICIENT_FUNDS`, `CURRENCY_MISMATCH`,
 src/main/java/com/nupurad/ledger
 ├── account/    accounts: API, service, repository
 ├── idempotency/ Idempotency-Key handling: Postgres record, Redis cache, replay
+├── invariant/  the ledger-wide correctness check
 ├── ledger/     LedgerPoster (the only way money moves), entries, transactions
 ├── transfer/   transfer API on top of the ledger
 └── common/     error handling
@@ -190,5 +302,7 @@ src/main/resources/db/migration   Flyway SQL migrations
 load-tests/                        Gatling load tests (standalone Maven project)
 observability/                     Prometheus config and the Grafana dashboard
 scripts/benchmark.sh               Benchmarks every strategy on a fresh database
+scripts/hot-account-benchmark.sh   Measures hot-account sharding, before and after
+scripts/invariant-run.sh           Large transfer run, then the invariant check
 docs/benchmarks/                   Benchmark results (results.csv) and the exporter
 ```

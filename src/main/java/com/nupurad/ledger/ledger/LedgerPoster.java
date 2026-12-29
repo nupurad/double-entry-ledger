@@ -17,8 +17,8 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import com.nupurad.ledger.account.Account;
 import com.nupurad.ledger.account.AccountNotFoundException;
+import com.nupurad.ledger.account.AccountRef;
 import com.nupurad.ledger.account.AccountRepository;
 import com.nupurad.ledger.common.ApiException;
 import com.nupurad.ledger.common.ConcurrencyConflictException;
@@ -99,12 +99,12 @@ public class LedgerPoster {
     }
 
     private PostedTransaction postOnce(PostingRequest request, long amount) {
-        Map<UUID, Account> involved = accounts.findAllById(
+        Map<UUID, AccountRef> involved = accounts.findRefsById(
                         request.legs().stream().map(Leg::accountId).distinct().toList())
                 .stream()
-                .collect(Collectors.toMap(Account::id, Function.identity()));
+                .collect(Collectors.toMap(AccountRef::id, Function.identity()));
         for (Leg leg : request.legs()) {
-            Account account = involved.get(leg.accountId());
+            AccountRef account = involved.get(leg.accountId());
             if (account == null) {
                 throw new AccountNotFoundException(leg.accountId());
             }
@@ -132,7 +132,8 @@ public class LedgerPoster {
         List<BalanceChange> changes = new ArrayList<>();
         netChanges.forEach((accountId, change) -> {
             if (change != 0) {
-                changes.add(new BalanceChange(accountId, change, involved.get(accountId).allowNegative()));
+                AccountRef account = involved.get(accountId);
+                changes.add(new BalanceChange(accountId, change, account.allowNegative(), account.shardCount()));
             }
         });
         // Unchecked exceptions from here roll back the header and entries too.

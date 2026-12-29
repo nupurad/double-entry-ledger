@@ -33,4 +33,10 @@ public class AccountController {
     public Account get(@PathVariable UUID id) {
         return accounts.get(id);
     }
+
+    /** Splits a hot account's balance across several rows. Not reversible. */
+    @PostMapping("/{id}/shards")
+    public Account shard(@PathVariable UUID id, @Valid @RequestBody ShardAccountRequest request) {
+        return accounts.shard(id, request);
+    }
 }

@@ -13,12 +13,19 @@ public class BalanceUpdaterConfiguration {
     private static final Logger log = LoggerFactory.getLogger(BalanceUpdaterConfiguration.class);
 
     @Bean
-    BalanceUpdater balanceUpdater(ConcurrencyProperties properties, JdbcClient jdbc) {
+    ShardBalanceWriter shardBalanceWriter(JdbcClient jdbc) {
+        return new ShardBalanceWriter(jdbc);
+    }
+
+    @Bean
+    BalanceUpdater balanceUpdater(ConcurrencyProperties properties, JdbcClient jdbc, ShardBalanceWriter shards) {
         log.info("Ledger concurrency strategy: {}", properties.strategy());
-        return switch (properties.strategy()) {
+        BalanceUpdater strategy = switch (properties.strategy()) {
             case ATOMIC -> new AtomicBalanceUpdater(jdbc);
             case PESSIMISTIC -> new PessimisticBalanceUpdater(jdbc);
             case OPTIMISTIC -> new OptimisticBalanceUpdater(jdbc);
         };
+        // Sharded accounts have their own write path; everything else uses the strategy above.
+        return new ShardAwareBalanceUpdater(strategy, shards);
     }
 }

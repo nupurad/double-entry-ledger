@@ -147,3 +147,51 @@ the transfer, and the transfer runs inside a savepoint. Postgres's primary key o
 `idempotency_keys` makes a concurrent duplicate wait, then replay. Redis keeps a copy of each
 completed response for 24 hours for fast replays; Postgres keeps keys permanently and is the
 source of truth, so Redis being empty or unavailable never changes the outcome.
+
+## 10. Hot accounts (sharding)
+
+An account that is written to constantly becomes a bottleneck: every transfer touching it waits for
+the same row lock. Such an account can have its balance split across `shardCount` rows in
+`account_shards`.
+
+- An account is sharded at creation (`shardCount` on `POST /v1/accounts`) or later
+  (`POST /v1/accounts/{id}/shards`, which moves the whole balance into shard 0 under a row lock).
+  Sharding is one-way: an account cannot be re-sharded or un-sharded.
+- A sharded account's money lives **only** in its shard rows. Its own `balance` column must stay
+  zero, which a `CHECK` constraint enforces, so there is never a question of which one is real.
+- **Credits** go to a shard chosen at random. That is the whole point: concurrent credits take
+  different row locks instead of queueing on one.
+- **Debits** try one random shard first. If that shard alone cannot cover the amount, the debit
+  locks every shard in `shard_no` order and takes from as many as needed. A payment is never
+  rejected for money the account actually holds.
+- **Reads** sum the shard rows, so a balance is always exact and never stale.
+- Overdraft protection is unchanged: the drain path checks the total before taking anything, and
+  each shard row carries its own non-negative `CHECK`.
+- Sharded accounts bypass the ATOMIC / PESSIMISTIC / OPTIMISTIC strategies and use the shard write
+  path instead; both locking orders stay consistent, so transfers still cannot deadlock.
+
+*Enforced in:* `ShardBalanceWriter` and `ShardAwareBalanceUpdater`. Verified by `ShardedAccountTest`.
+
+## 11. Invariants
+
+The ledger must satisfy all four of these at every moment, and
+`POST /admin/invariants/check` proves it:
+
+| # | Invariant |
+| --- | --- |
+| 1 | Total debits equal total credits across every entry ever written |
+| 2 | Every single transaction's debits equal its credits |
+| 3 | Every account's stored balance equals the sum of its entries, on the account's normal side (for a sharded account, the sum of its shards) |
+| 4 | Every sharded account has exactly `shard_count` shard rows |
+
+- The entries are the source of truth. When a stored balance disagrees with them, the entries are
+  right and the balance is wrong.
+- The check runs in one `REPEATABLE READ` transaction, so it sees a single consistent snapshot.
+  Reading without a snapshot would report false drift whenever a transfer committed between two of
+  its queries.
+- It takes no locks, so it can run against live traffic.
+- It reports; it never repairs. A ledger is fixed by posting a correcting transaction, not by
+  editing a balance.
+
+*Enforced in:* `InvariantChecker`. Verified by `InvariantCheckerTest`, which also stages corruption
+behind the application's back to prove each rule fires.

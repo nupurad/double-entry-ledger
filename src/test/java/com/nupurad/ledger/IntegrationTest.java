@@ -34,7 +34,12 @@ public abstract class IntegrationTest {
     }
 
     protected Account open(String name, AccountType type, String currency) {
-        return accountService.open(new OpenAccountRequest(name, type, currency, false));
+        return accountService.open(new OpenAccountRequest(name, type, currency, false, null));
+    }
+
+    /** Opens an account whose balance is split across {@code shardCount} rows. */
+    protected Account openSharded(String name, AccountType type, int shardCount) {
+        return accountService.open(new OpenAccountRequest(name, type, "USD", false, shardCount));
     }
 
     protected PostedTransaction transfer(UUID from, UUID to, long amountMinor) {

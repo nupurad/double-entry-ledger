@@ -10,7 +10,7 @@ import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Creates and funds the wallets a load test transfers between, through the public API. */
+/** Creates and funds the accounts a load test transfers between, through the public API. */
 final class LedgerSetup {
 
     private static final Pattern ID = Pattern.compile("\"id\"\\s*:\\s*\"([0-9a-f-]{36})\"");
@@ -24,27 +24,31 @@ final class LedgerSetup {
 
     /** Opens a platform cash account and {@code count} wallets, each funded with {@code balance} cents. */
     List<String> fundedWallets(int count, long balance) {
-        String cash = openAccount("Load-test cash", "ASSET");
+        String cash = openAccount("Load-test cash", "ASSET", 1);
         List<String> wallets = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
-            String wallet = openAccount("Load-test wallet " + i, "LIABILITY");
-            send("/v1/transfers", """
-                    {"fromAccountId":"%s","toAccountId":"%s","amountMinor":%d,"currency":"USD"}
-                    """.formatted(cash, wallet, balance), 201);
+            String wallet = openAccount("Load-test wallet " + i, "LIABILITY", 1);
+            fund(cash, wallet, balance);
             wallets.add(wallet);
         }
         return wallets;
     }
 
-    private String openAccount(String name, String type) {
+    String openAccount(String name, String type, int shardCount) {
         String body = send("/v1/accounts", """
-                {"name":"%s","type":"%s","currency":"USD"}
-                """.formatted(name, type), 201);
+                {"name":"%s","type":"%s","currency":"USD","shardCount":%d}
+                """.formatted(name, type, shardCount), 201);
         Matcher matcher = ID.matcher(body);
         if (!matcher.find()) {
             throw new IllegalStateException("No id in response: " + body);
         }
         return matcher.group(1);
+    }
+
+    void fund(String cashAccount, String target, long amountMinor) {
+        send("/v1/transfers", """
+                {"fromAccountId":"%s","toAccountId":"%s","amountMinor":%d,"currency":"USD"}
+                """.formatted(cashAccount, target, amountMinor), 201);
     }
 
     private String send(String path, String json, int expectedStatus) {
