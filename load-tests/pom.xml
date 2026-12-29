@@ -17,6 +17,10 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <gatling.version>3.16.1</gatling.version>
         <gatling-maven-plugin.version>4.22.4</gatling-maven-plugin.version>
+        <!-- Default simulation. Override on the command line:
+             -Dgatling.simulationClass=com.nupurad.ledger.load.HotMerchantSimulation
+             A plugin <configuration> value would beat -D, so it reads this property instead. -->
+        <gatling.simulationClass>com.nupurad.ledger.load.TransferSimulation</gatling.simulationClass>
     </properties>
 
     <dependencies>
@@ -35,7 +39,7 @@
                 <artifactId>gatling-maven-plugin</artifactId>
                 <version>${gatling-maven-plugin.version}</version>
                 <configuration>
-                    <simulationClass>com.nupurad.ledger.load.TransferSimulation</simulationClass>
+                    <simulationClass>${gatling.simulationClass}</simulationClass>
                 </configuration>
             </plugin>
         </plugins>

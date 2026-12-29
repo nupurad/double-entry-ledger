@@ -19,6 +19,7 @@ import com.nupurad.ledger.common.ConcurrencyConflictException;
 import com.nupurad.ledger.ledger.BalanceUpdater;
 import com.nupurad.ledger.ledger.ConcurrencyStrategy;
 import com.nupurad.ledger.ledger.InsufficientFundsException;
+import com.nupurad.ledger.ledger.ShardAwareBalanceUpdater;
 
 import io.micrometer.core.instrument.MeterRegistry;
 
@@ -48,7 +49,9 @@ abstract class ConcurrentTransfersTest extends IntegrationTest {
 
     @Test
     void runsTheConfiguredStrategy() {
-        assertThat(balanceUpdater.getClass().getSimpleName())
+        // Every account goes through the shard-aware wrapper; the strategy sits underneath it.
+        assertThat(balanceUpdater).isInstanceOf(ShardAwareBalanceUpdater.class);
+        assertThat(((ShardAwareBalanceUpdater) balanceUpdater).delegate().getClass().getSimpleName())
                 .startsWithIgnoringCase(strategy().name());
     }
 
