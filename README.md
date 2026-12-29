@@ -4,11 +4,11 @@ A payments ledger in Java 25 and Spring Boot 4: money moves only through
 balanced double-entry transactions, stays correct under heavy concurrency, and
 every claim is backed by a test or a benchmark.
 
-> **Status: Phase 4.** A correct, concurrency-safe ledger core (Phase 1),
-> idempotent transfers backed by Postgres and Redis (Phase 2), three
+> **Status: Phase 5, feature complete.** A correct, concurrency-safe ledger core
+> (Phase 1), idempotent transfers backed by Postgres and Redis (Phase 2), three
 > interchangeable locking strategies with load tests and dashboards (Phase 3),
-> and hot-account sharding plus a ledger-wide invariant checker (Phase 4).
-> Kafka comes next.
+> hot-account sharding and a ledger-wide invariant checker (Phase 4), and a
+> transactional outbox feeding Kafka and a statement read model (Phase 5).
 
 ## What it guarantees
 
@@ -23,6 +23,8 @@ every claim is backed by a test or a benchmark.
 | A retry gets exactly the first response | Response stored per key (successes and 4xx errors) and replayed byte for byte |
 | One busy account doesn't serialize everything | Its balance is split across N rows, so concurrent credits take different locks |
 | The whole ledger still adds up | `POST /admin/invariants/check` re-derives every balance from the entries in one consistent snapshot |
+| An event is never lost, and never announces a transfer that rolled back | The event is written to the outbox in the same transaction as the entries |
+| A redelivered event has no second effect | The consumer claims the event id in the same transaction as its own write |
 
 ## Design decisions
 
@@ -46,6 +48,13 @@ every claim is backed by a test or a benchmark.
   money the account holds. Everything else about the account is unchanged.
 - **The entries are the only source of truth.** Stored balances are a cache, and
   the invariant checker exists to prove the cache never silently diverges.
+- **Events go through an outbox, not a direct publish.** No transaction spans
+  Postgres and Kafka, so a transfer writes its events to a table alongside the
+  entries and a relay moves them afterwards. Delivery is at-least-once by
+  design, and consumers deduplicate.
+- **The event is a published contract, not the domain object.** `TransferPostedEvent`
+  is defined separately from the ledger's own records, so the schema can change
+  without breaking consumers.
 - **Money only enters through transactions.** Accounts open at zero. A top-up is
   a transfer from a platform cash account (an asset) to a customer wallet (a liability).
 
@@ -98,30 +107,53 @@ STRATEGY=PESSIMISTIC HOT_RATIO=1.0 TARGET_RPS=800 \
   ./scripts/hot-account-benchmark.sh                                # longer lock hold, all traffic on one account
 ```
 
-### Results: sharding only pays when the row is actually the bottleneck
+### Results
 
-MacBook Air M4 (16 GB), ATOMIC strategy, 1,000 paying wallets, 80% of transfers
-crediting one merchant, ramping to 500/s then holding 60 s.
+Two runs, because the first one is the more useful lesson.
 
-| Merchant layout | Sent | Errors | p50 | p95 | p99 | Max |
+**At moderate load, sharding changed nothing.** ATOMIC strategy, 1,000 paying
+wallets, 80% of transfers crediting one merchant, ramping to 500/s then holding
+60 s:
+
+| Merchant layout | Completed | Errors | p50 | p95 | p99 | Max |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 row | 37,650 | 0 | 2 | 3 | 52 | 693 |
 | 16 shards | 37,650 | 0 | 2 | 4 | 58 | 453 |
 
-**Sharding changed nothing here, and that is the point.** About 335 writes/s
-landed on the merchant's row. Under ATOMIC the row is locked for one statement
-plus the commit, on the order of a millisecond, so one row absorbs far more
-than that. The row was never the bottleneck, so splitting it had nothing to fix
-— the small p99 difference is run-to-run noise.
+About 335 writes/s landed on the merchant's row. Under ATOMIC that row is locked
+for one statement plus the commit, on the order of a millisecond, so one row
+absorbs far more than that. The row was never the bottleneck, and the small p99
+difference is run-to-run noise.
 
-Sharding earns its keep when the lock is held longer or the rate is higher:
-under PESSIMISTIC the row stays locked across a round trip to the application,
-and the overload runs in the benchmarks below show what a contended row costs
-once it does saturate. The lesson is the ordinary one: measure first, and keep
-the optimization behind a flag so it can be turned on for the accounts that
-need it.
+**Once the row really is the bottleneck, sharding is the difference between
+collapsing and working.** PESSIMISTIC strategy, which holds the row lock across
+a round trip to the application, with 100% of transfers crediting the merchant,
+ramping to 800/s then holding 60 s:
 
-Both runs passed the invariant check afterwards (`"holds": true`, zero drift).
+| Merchant layout | Completed | Errors | Throughput | p50 | p95 | p99 | Max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 row | 48,417 | 11,733 (19.5%) | 323/s | 7,227 | 24,983 | 26,698 | 60,002 |
+| 16 shards | 60,150 | **0** | **668/s** | **2** | **10** | **232** | 761 |
+
+Same code, same load, one configuration value apart:
+
+- **Errors: 19.5% → 0.** Unsharded, requests queued on the single row until the
+  connection pool and then the server's accept queue overflowed.
+- **Throughput: 2.1x** (323 → 668 successful transfers/s).
+- **Median latency: 7.2 seconds → 2 milliseconds.** The p99 fell from 26.7 s to
+  232 ms, and the worst request from a 60 s timeout to 761 ms.
+- Unsharded, only 26% of requests finished under 800 ms. Sharded, **100%** did.
+
+Both runs passed the invariant check afterwards (`"holds": true`, zero drift
+across 122,300 entries), so the faster configuration is not trading correctness
+for speed.
+
+**The takeaway for the design:** sharding is not a free upgrade, it is a tool for
+a specific problem. It costs an extra table, a one-way migration step, and a
+more complicated debit path, and at moderate load it buys nothing. That is why
+it is opt-in per account rather than the default — and why the lock strategy
+matters so much: ATOMIC's short lock hold raises the load a single row can take
+before any of this is needed.
 
 ## Proving the books add up
 
@@ -163,6 +195,57 @@ transfers/s:
 
 Every account's stored balance matched the sum of its entries, and the full
 check over 232,300 entries took under half a second.
+
+## Events and the read model
+
+A transfer has to update the ledger *and* tell other services about it, and no
+transaction spans Postgres and Kafka. Publishing before the commit would
+announce transfers that later roll back; publishing after it loses events when
+the process dies in between. So the ledger writes the event to an `outbox`
+table in the same transaction as the entries, and a relay moves it to Kafka
+afterwards.
+
+```
+POST /v1/transfers
+      │
+      ▼  one database transaction
+ ┌──────────────────────────────────────────┐
+ │ transactions + entries + balances        │
+ │ outbox rows (one per account involved)   │
+ └──────────────────────────────────────────┘
+      │  committed
+      ▼
+ OutboxRelay  ── SELECT … FOR UPDATE SKIP LOCKED ──▶ Kafka (keyed by account)
+      │  marks published_at after the broker acknowledges
+      ▼
+ StatementListener ──▶ StatementProjector ──▶ account_statement
+                       (claims event_id in the same transaction)
+```
+
+- **Events are keyed by account**, so everything about one account lands on one
+  partition and arrives in the order it was written. A transfer produces one
+  event per account involved.
+- **The relay waits for every broker acknowledgement** before marking a batch
+  published. If anything fails, the transaction rolls back and the rows are
+  retried on the next pass.
+- **Delivery is at-least-once, never at-most-once.** If Kafka acknowledges a
+  message and the commit then fails, the event is published again. That is why
+  `processed_events` exists: the consumer claims the event id in the same
+  transaction as its own write, so a duplicate has no second effect.
+- **Published rows are kept**, not deleted, as a record of what was sent and
+  when. The partial index means the relay only ever scans rows still waiting —
+  on a table of 200,000 rows the index covering the unpublished ones is 16 kB.
+
+The statement read model is what the events are for. It answers "what happened
+on my account, and who was on the other side", which the ledger tables cannot
+do without joining both legs of every transaction:
+
+```bash
+curl -s localhost:8080/v1/accounts/<id>/statement | python3 -m json.tool
+```
+
+In production this projection would belong to a separate service with its own
+database; here it shares one so the whole thing runs with `docker compose up`.
 
 ## Benchmarks
 
@@ -246,7 +329,7 @@ Requirements: Java 25 and Docker Desktop.
 
 ```bash
 ./mvnw verify                 # build and run all tests (Testcontainers starts Postgres)
-docker compose up -d          # Postgres :5433, Redis :6380, Prometheus :9090, Grafana :3000
+docker compose up -d          # Postgres :5433, Redis :6380, Kafka :9094, Prometheus :9090, Grafana :3000
 ./mvnw spring-boot:run        # start the API on http://localhost:8080
 ```
 
@@ -277,6 +360,7 @@ curl -s localhost:8080/v1/accounts/<alice-id>
 | `POST` | `/v1/accounts/{id}/shards` | Split a hot account's balance across N rows |
 | `POST` | `/v1/transfers` | Move money: debit `fromAccountId`, credit `toAccountId`. Requires `Idempotency-Key` |
 | `GET` | `/v1/transfers/{id}` | A transfer and its entries |
+| `GET` | `/v1/accounts/{id}/statement` | Statement feed from the read model, newest first |
 | `POST` | `/admin/invariants/check` | Re-derive every balance from the entries; 200 if the ledger holds, 409 if not |
 | `GET` | `/actuator/health` | Health check |
 | `GET` | `/actuator/prometheus` | Metrics for Prometheus |
@@ -295,6 +379,8 @@ src/main/java/com/nupurad/ledger
 ├── account/    accounts: API, service, repository
 ├── idempotency/ Idempotency-Key handling: Postgres record, Redis cache, replay
 ├── invariant/  the ledger-wide correctness check
+├── outbox/     transactional outbox: events and the Kafka relay
+├── statement/  the read model built from those events
 ├── ledger/     LedgerPoster (the only way money moves), entries, transactions
 ├── transfer/   transfer API on top of the ledger
 └── common/     error handling

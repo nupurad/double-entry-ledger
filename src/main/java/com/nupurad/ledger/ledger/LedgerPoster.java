@@ -22,6 +22,7 @@ import com.nupurad.ledger.account.AccountRef;
 import com.nupurad.ledger.account.AccountRepository;
 import com.nupurad.ledger.common.ApiException;
 import com.nupurad.ledger.common.ConcurrencyConflictException;
+import com.nupurad.ledger.outbox.OutboxWriter;
 
 /**
  * The only way money moves. Posts a balanced transaction: writes the journal
@@ -41,16 +42,19 @@ public class LedgerPoster {
     private final AccountRepository accounts;
     private final LedgerRepository ledger;
     private final BalanceUpdater balanceUpdater;
+    private final OutboxWriter outbox;
     private final LedgerMetrics metrics;
     private final TransactionTemplate attempt;
     private final int maxAttempts;
     private final long baseBackoffNanos;
 
     public LedgerPoster(AccountRepository accounts, LedgerRepository ledger, BalanceUpdater balanceUpdater,
-            LedgerMetrics metrics, ConcurrencyProperties properties, PlatformTransactionManager transactionManager) {
+            OutboxWriter outbox, LedgerMetrics metrics, ConcurrencyProperties properties,
+            PlatformTransactionManager transactionManager) {
         this.accounts = accounts;
         this.ledger = ledger;
         this.balanceUpdater = balanceUpdater;
+        this.outbox = outbox;
         this.metrics = metrics;
         this.attempt = new TransactionTemplate(transactionManager);
         this.attempt.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
@@ -139,8 +143,11 @@ public class LedgerPoster {
         // Unchecked exceptions from here roll back the header and entries too.
         balanceUpdater.apply(changes);
 
-        return new PostedTransaction(transactionId, request.type(), TransactionStatus.POSTED,
+        PostedTransaction posted = new PostedTransaction(transactionId, request.type(), TransactionStatus.POSTED,
                 request.currency(), amount, request.description(), createdAt, entries);
+        // Same transaction as the entries: the ledger and the announcement commit together.
+        outbox.recordTransferPosted(posted);
+        return posted;
     }
 
     /** Exponential backoff with full jitter: sleep a random time up to base * 2^(attempt - 1). */
