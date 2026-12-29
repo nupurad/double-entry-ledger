@@ -1,0 +1,19 @@
+spring:
+  application:
+    name: double-entry-ledger
+  datasource:
+    # reWriteBatchedInserts turns a JDBC batch into one multi-row INSERT
+    url: jdbc:postgresql://localhost:5433/ledger?reWriteBatchedInserts=true
+    username: ledger
+    password: ledger
+    hikari:
+      maximum-pool-size: 20
+  threads:
+    virtual:
+      enabled: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
