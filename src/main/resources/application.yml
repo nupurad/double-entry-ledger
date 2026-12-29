@@ -23,9 +23,22 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
+  metrics:
+    tags:
+      # Every metric is labelled with the strategy, so benchmark runs can be compared.
+      strategy: ${ledger.concurrency.strategy}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
 
 ledger:
+  concurrency:
+    # ATOMIC (conditional UPDATE), PESSIMISTIC (SELECT ... FOR NO KEY UPDATE)
+    # or OPTIMISTIC (version check + retry). Override with LEDGER_CONCURRENCY_STRATEGY.
+    strategy: ATOMIC
+    optimistic-max-attempts: 5
+    optimistic-base-backoff: 2ms
   idempotency:
     # How long Redis keeps a response for replay. Postgres keeps keys permanently for now.
     cache-ttl: 24h

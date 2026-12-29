@@ -4,9 +4,10 @@ A payments ledger in Java 25 and Spring Boot 4: money moves only through
 balanced double-entry transactions, stays correct under heavy concurrency, and
 every claim is backed by a test or a benchmark.
 
-> **Status: Phase 2.** A correct, concurrency-safe ledger core (Phase 1) with
-> idempotent, safely retryable transfers backed by Postgres and Redis (Phase 2).
-> Kafka, load tests and hot-account optimizations come in later phases.
+> **Status: Phase 3.** A correct, concurrency-safe ledger core (Phase 1),
+> idempotent transfers backed by Postgres and Redis (Phase 2), and three
+> interchangeable locking strategies with load tests and live dashboards to
+> compare them (Phase 3). Hot-account optimizations and Kafka come next.
 
 ## What it guarantees
 
@@ -14,7 +15,7 @@ every claim is backed by a test or a benchmark.
 | --- | --- |
 | Every transaction balances (debits = credits) | Checked in `LedgerPoster`, and re-checked by a deferred Postgres trigger at `COMMIT` |
 | Entries are never edited or deleted | Postgres trigger rejects `UPDATE` and `DELETE` on `entries` |
-| No overdrafts, even under concurrency | Atomic conditional `UPDATE … WHERE balance + :change >= 0`, plus a `CHECK` constraint |
+| No overdrafts, even under concurrency | The configured locking strategy (below), plus a `CHECK` constraint |
 | No deadlocks between opposite transfers | Balance updates always run in ascending account-id order |
 | Stored balance = sum of entries | Verified by the concurrency test after 200 simultaneous transfers |
 | A retried transfer never moves money twice | Idempotency key claimed in the same database transaction as the transfer |
@@ -28,8 +29,8 @@ every claim is backed by a test or a benchmark.
 - **Money as `BIGINT` minor units** (cents). No floating point anywhere.
 - **UUID identifiers**, generated in the application.
 - **Plain SQL with `JdbcClient`**, not JPA, so the locking and batching are explicit.
-- **Read Committed isolation.** Row locks taken by the conditional updates are
-  enough; Serializable isn't needed.
+- **Read Committed isolation.** Each strategy's row locks or version checks
+  are enough; Serializable isn't needed.
 - **Idempotency keys live in Postgres; Redis is only a cache.** The key is
   claimed inside the transfer's transaction and the transfer runs in a
   savepoint, so a business error (for example insufficient funds) rolls back
@@ -39,13 +40,104 @@ every claim is backed by a test or a benchmark.
 - **Money only enters through transactions.** Accounts open at zero. A top-up is
   a transfer from a platform cash account (an asset) to a customer wallet (a liability).
 
+## Concurrency strategies
+
+The same correctness tests run against all three; pick one at startup with
+`ledger.concurrency.strategy` (or `LEDGER_CONCURRENCY_STRATEGY`).
+
+| Strategy | How a balance changes | Under contention |
+| --- | --- | --- |
+| `ATOMIC` (default) | One `UPDATE … SET balance = balance + :change WHERE balance + :change >= 0` per account | Short row lock per statement; no extra reads |
+| `PESSIMISTIC` | `SELECT … FOR NO KEY UPDATE` locks the rows, Java checks funds, then `UPDATE` | Requests queue on the row lock |
+| `OPTIMISTIC` | Read without locks, then `UPDATE … WHERE version = :read` | Lost races retry in a savepoint (5 attempts, jittered backoff), then `503 CONCURRENCY_CONFLICT` |
+
+All three update accounts in one global order, so opposite transfers can't
+deadlock. `PESSIMISTIC` uses `FOR NO KEY UPDATE` because `FOR UPDATE` conflicts
+with the `KEY SHARE` lock that each new entry's foreign key takes on its account.
+
+## Benchmarks
+
+```bash
+./scripts/benchmark.sh                  # every strategy, 1000 wallets (low contention)
+ACCOUNTS=10 ./scripts/benchmark.sh      # every strategy, 10 wallets (high contention)
+```
+
+Each strategy runs on a fresh database under the same open-model load (ramp
+to `TARGET_RPS`, default 1000/s, over 30 s, hold 60 s). Gatling writes an HTML
+report per run to `load-tests/target/gatling/`; watch live in Grafana at
+http://localhost:3000.
+
+### Results
+
+MacBook Air M4 (16 GB), Java 26, Postgres 18 and Redis 8 in Docker, connection pool of 20.
+Gatling ran on the same machine. Open-model load: ramp from 10 to the target rate over 30 s, then
+hold it for 60 s. Latencies are end to end, in milliseconds, and include the ramp-up. Errors are
+requests that didn't get a `201`.
+
+**Contention below capacity: 10 wallets, 300 transfers/s.** The fairest comparison of the strategies.
+
+| Strategy | Succeeded | Errors | p50 | p95 | p99 | Max |
+| --- | --- | --- | --- | --- | --- | --- |
+| ATOMIC | 22,650 | 0% | 2 | 10 | 129 | 520 |
+| PESSIMISTIC | 22,650 | 0% | 2 | 17 | 513 | 1,147 |
+| OPTIMISTIC | 21,965 | 3.0% (all `503`) | 2 | 867 | 1,472 | 2,726 |
+
+**Low contention: 1,000 wallets, 1,000 transfers/s**
+
+| Strategy | Succeeded | Errors | p50 | p95 | p99 | Max |
+| --- | --- | --- | --- | --- | --- | --- |
+| ATOMIC (run 1) | 75,150 | 0% | 2 | 20 | 551 | 1,267 |
+| ATOMIC (run 2) | 75,150 | 0% | 2 | 59 | 754 | 1,737 |
+| PESSIMISTIC | 75,150 | 0% | 2 | 18 | 77 | 240 |
+| OPTIMISTIC | 75,150 | 0% | 2 | 8 | 55 | 308 |
+
+**Overload: 10 wallets, 1,000 transfers/s**
+
+| Strategy | Succeeded | Errors | p50 | p95 | p99 |
+| --- | --- | --- | --- | --- | --- |
+| ATOMIC | 46,907 | 37.6% | 9,147 | 29,089 | 30,093 |
+| PESSIMISTIC | 67,101 | 10.7% | 1,463 | 16,804 | 17,110 |
+| OPTIMISTIC | 31,630 | 57.9% | 2,657 | 29,119 | 30,879 |
+
+### What the numbers show
+
+- **Under real contention, ATOMIC wins.** At 300 transfers/s across 10 wallets it had zero errors
+  and the best tail (p99 129 ms). Its row lock lasts one statement. PESSIMISTIC holds its locks
+  across a round trip to Java, so its tail is about 4x worse (p99 513 ms). OPTIMISTIC loses version
+  races, retries with backoff while holding a connection, and gave up on 3% of transfers (`503`,
+  safe to retry); its p95 is close to a second.
+- **At low contention the strategies are close.** All three handled 1,000 transfers/s with zero
+  errors and a 2 ms median. ATOMIC showed a worse p99 in both runs (551 and 754 ms). ATOMIC also
+  ran first in both runs, so this may be an ordering effect; re-running with the order reversed
+  (`STRATEGIES="OPTIMISTIC PESSIMISTIC ATOMIC"`) would settle it.
+- **Past capacity, every strategy collapses.** At 1,000 transfers/s on 10 wallets, thousands of
+  requests queued for the 20 database connections and failed after the 30 s pool timeout (`500`),
+  and the server's accept queue overflowed. OPTIMISTIC degraded worst (58% errors), since retries
+  multiply the load exactly when the system is saturated. Overload numbers show how a system fails,
+  not which strategy is faster.
+- **Correctness held in every run:** no lost updates, overdrafts or deadlocks. Every failure was a
+  timeout, a `503`, or a dropped connection, never a wrong balance.
+- **The hot-account problem is real and measurable** (see the overload rows). Phase 4 addresses it
+  with sharded sub-balances.
+
+Every run, including the raw percentiles, is in
+[`docs/benchmarks/results.csv`](docs/benchmarks/results.csv).
+
+To reproduce:
+
+```bash
+ACCOUNTS=10 TARGET_RPS=300 ./scripts/benchmark.sh      # contention below capacity
+./scripts/benchmark.sh                                 # low contention
+ACCOUNTS=10 ./scripts/benchmark.sh                     # overload
+```
+
 ## Run it
 
 Requirements: Java 25 and Docker Desktop.
 
 ```bash
 ./mvnw verify                 # build and run all tests (Testcontainers starts Postgres)
-docker compose up -d          # start Postgres (host port 5433) and Redis (host port 6380)
+docker compose up -d          # Postgres :5433, Redis :6380, Prometheus :9090, Grafana :3000
 ./mvnw spring-boot:run        # start the API on http://localhost:8080
 ```
 
@@ -76,12 +168,14 @@ curl -s localhost:8080/v1/accounts/<alice-id>
 | `POST` | `/v1/transfers` | Move money: debit `fromAccountId`, credit `toAccountId`. Requires `Idempotency-Key` |
 | `GET` | `/v1/transfers/{id}` | A transfer and its entries |
 | `GET` | `/actuator/health` | Health check |
+| `GET` | `/actuator/prometheus` | Metrics for Prometheus |
 
 Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem responses
 with a machine-readable `code`: `INSUFFICIENT_FUNDS`, `CURRENCY_MISMATCH`,
 `SAME_ACCOUNT`, `ACCOUNT_NOT_FOUND`, `TRANSACTION_NOT_FOUND`,
 `VALIDATION_FAILED`, `MALFORMED_REQUEST`, `IDEMPOTENCY_KEY_REQUIRED`,
-`INVALID_IDEMPOTENCY_KEY`, `IDEMPOTENCY_KEY_REUSED`.
+`INVALID_IDEMPOTENCY_KEY`, `IDEMPOTENCY_KEY_REUSED`, and `CONCURRENCY_CONFLICT`
+(503 with `Retry-After`; safe to retry with the same key).
 
 ## Project layout
 
@@ -93,4 +187,8 @@ src/main/java/com/nupurad/ledger
 ├── transfer/   transfer API on top of the ledger
 └── common/     error handling
 src/main/resources/db/migration   Flyway SQL migrations
+load-tests/                        Gatling load tests (standalone Maven project)
+observability/                     Prometheus config and the Grafana dashboard
+scripts/benchmark.sh               Benchmarks every strategy on a fresh database
+docs/benchmarks/                   Benchmark results (results.csv) and the exporter
 ```

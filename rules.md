@@ -101,13 +101,28 @@ Rejected transfers:
 
 ## 8. Concurrency
 
-- Balance updates run as the last step of a transaction, so row locks are held only until `COMMIT`.
-- Within a transaction, balances are updated in ascending account-id order. Every transaction
-  locks accounts in the same order, so two opposite transfers cannot deadlock.
-- Isolation level is Postgres's default, Read Committed. The conditional update re-checks the
-  latest committed balance, so concurrent debits cannot overdraw an account.
+- One of three strategies applies balance changes, chosen at startup with
+  `ledger.concurrency.strategy`. All three must pass the same correctness tests.
 
-*Enforced in:* `LedgerPoster`. Verified by `ConcurrentTransfersTest`.
+| Strategy | How it stays correct |
+| --- | --- |
+| `ATOMIC` (default) | One conditional `UPDATE` per account: Postgres locks the row, re-checks `balance + change >= 0` against the latest committed value, and writes |
+| `PESSIMISTIC` | `SELECT … FOR NO KEY UPDATE` locks the rows first; funds are checked in Java while the locks are held |
+| `OPTIMISTIC` | Balances and versions are read without locks; each `UPDATE` succeeds only if the version is unchanged. A lost race retries the whole posting in a savepoint, up to 5 attempts with jittered backoff, then fails with `503 CONCURRENCY_CONFLICT` |
+
+- Every balance update increments the account's `version`, whatever the strategy.
+- Balance updates run as the last step of a transaction, so row locks are held only until `COMMIT`.
+- Balances are updated in one global order (account ids compared as strings, which matches
+  Postgres's uuid ordering). Every transaction locks accounts in the same order, so two opposite
+  transfers cannot deadlock.
+- `PESSIMISTIC` uses `FOR NO KEY UPDATE`, not `FOR UPDATE`: each new entry's foreign key takes a
+  `KEY SHARE` lock on its account, and `FOR UPDATE` conflicts with it, which would deadlock.
+- Isolation level is Postgres's default, Read Committed.
+- `503 CONCURRENCY_CONFLICT` is temporary and never stored for idempotent replay: retrying with the
+  same `Idempotency-Key` runs the transfer again.
+
+*Enforced in:* `LedgerPoster` and the `BalanceUpdater` implementations. Verified by
+`AtomicConcurrencyTest`, `PessimisticConcurrencyTest` and `OptimisticConcurrencyTest`.
 
 ## 9. Idempotency (safe retries)
 
