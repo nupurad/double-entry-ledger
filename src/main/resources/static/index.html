@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Double-Entry Ledger — demo console</title>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #171d25; --line: #262f3b; --ink: #e6edf3;
+    --dim: #8b98a9; --accent: #4493f8; --good: #3fb950; --warn: #d29922; --bad: #f85149;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink); line-height: 1.5;
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  header { border-bottom: 1px solid var(--line); padding: 20px 24px; }
+  header h1 { margin: 0; font-size: 19px; letter-spacing: -0.01em; }
+  header p { margin: 4px 0 0; color: var(--dim); font-size: 13px; }
+  #status { float: right; font-size: 13px; color: var(--dim); font-family: var(--mono); }
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; padding: 16px 24px 48px; max-width: 1400px; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  section h2 { margin: 0 0 4px; font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); }
+  section > p.hint { margin: 0 0 14px; font-size: 13px; color: var(--dim); }
+  label { display: block; font-size: 12px; color: var(--dim); margin: 10px 0 4px; }
+  input, select, button { font: inherit; border-radius: 6px; }
+  input, select {
+    width: 100%; padding: 7px 9px; background: #0d1117; color: var(--ink); border: 1px solid var(--line);
+  }
+  input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  button {
+    padding: 8px 14px; background: var(--accent); color: #fff; border: 0; cursor: pointer; font-weight: 600;
+  }
+  button.secondary { background: #21262d; color: var(--ink); border: 1px solid var(--line); font-weight: 500; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button:hover:not(:disabled) { filter: brightness(1.12); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; }
+  .row > * { flex: 1; min-width: 0; }
+  .row > button { flex: 0 0 auto; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  code, pre, .mono { font-family: var(--mono); font-size: 12.5px; }
+  pre {
+    background: #0d1117; border: 1px solid var(--line); border-radius: 6px; padding: 10px;
+    overflow: auto; max-height: 260px; margin: 10px 0 0; white-space: pre-wrap; word-break: break-all;
+  }
+  .account {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
+    padding: 9px 0; border-bottom: 1px solid var(--line);
+  }
+  .account:last-child { border-bottom: 0; }
+  .account .name { font-weight: 600; }
+  .account .meta { color: var(--dim); font-size: 12px; }
+  .account .balance { font-family: var(--mono); font-size: 15px; white-space: nowrap; }
+  .tag {
+    display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px;
+    font-weight: 600; letter-spacing: 0.03em; vertical-align: middle;
+  }
+  .tag.replayed { background: rgba(210,153,34,0.18); color: var(--warn); border: 1px solid rgba(210,153,34,0.4); }
+  .tag.fresh { background: rgba(63,185,80,0.15); color: var(--good); border: 1px solid rgba(63,185,80,0.35); }
+  .tag.err { background: rgba(248,81,73,0.15); color: var(--bad); border: 1px solid rgba(248,81,73,0.35); }
+  .tag.shard { background: rgba(68,147,248,0.15); color: var(--accent); border: 1px solid rgba(68,147,248,0.35); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--dim); font-weight: 500; font-size: 11px;
+       text-transform: uppercase; letter-spacing: 0.05em; padding-bottom: 6px; }
+  td { padding: 7px 0; border-top: 1px solid var(--line); }
+  td.amount { text-align: right; font-family: var(--mono); white-space: nowrap; }
+  .debit { color: var(--bad); } .credit { color: var(--good); }
+  .empty { color: var(--dim); font-size: 13px; padding: 14px 0; }
+  .flash { animation: flash 1.4s ease-out; }
+  @keyframes flash { from { background: rgba(68,147,248,0.22); } to { background: transparent; } }
+  .note { font-size: 12px; color: var(--dim); margin-top: 10px; }
+  .wide { grid-column: 1 / -1; }
+</style>
+</head>
+<body>
+
+<header>
+  <span id="status">connecting…</span>
+  <h1>Double-Entry Ledger</h1>
+  <p>A demo console for the API. Everything here is a real HTTP call to the service on this host.</p>
+</header>
+
+<main>
+
+  <section>
+    <h2>1 · Accounts</h2>
+    <p class="hint">Accounts open at zero. Money only enters through a transfer from an asset account,
+       exactly like a real top-up.</p>
+    <div class="row">
+      <button id="seed">Set up a demo ledger</button>
+      <button class="secondary" id="forget">Forget these accounts</button>
+    </div>
+    <div id="accounts"><p class="empty">No accounts yet.</p></div>
+    <p class="note">Account ids are kept in this browser. The API has no "list every account"
+       endpoint on purpose — a real payments API would never expose one.</p>
+  </section>
+
+  <section>
+    <h2>2 · Transfer, and retry it safely</h2>
+    <p class="hint">Send a transfer, then send the <em>same</em> request again with the same
+       Idempotency-Key. The response comes back identical and no money moves.</p>
+    <div class="grid2">
+      <div><label for="from">From (debited)</label><select id="from"></select></div>
+      <div><label for="to">To (credited)</label><select id="to"></select></div>
+    </div>
+    <div class="grid2">
+      <div><label for="amount">Amount (dollars)</label><input id="amount" value="25.00"></div>
+      <div><label for="key">Idempotency-Key</label><input id="key" class="mono"></div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button id="send">Send transfer</button>
+      <button class="secondary" id="again">Send again with the same key</button>
+      <button class="secondary" id="newkey">New key</button>
+    </div>
+    <div id="result"></div>
+  </section>
+
+  <section>
+    <h2>3 · Statement, built from Kafka events</h2>
+    <p class="hint">This panel reads a separate read model. Lines appear a moment <em>after</em> the
+       transfer: the event went through the outbox, Kafka and a consumer first.</p>
+    <label for="stmtAccount">Account</label>
+    <select id="stmtAccount"></select>
+    <div id="statement"><p class="empty">Pick an account.</p></div>
+  </section>
+
+  <section>
+    <h2>4 · Prove the books add up</h2>
+    <p class="hint">Re-derives every balance from the entries in one consistent snapshot, and checks
+       that total debits equal total credits.</p>
+    <button id="check">Run the invariant check</button>
+    <div id="invariants"></div>
+  </section>
+
+</main>
+
+<script>
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const money = (minor) => (minor / 100).toLocaleString("en-US", { style: "currency", currency: "USD" });
+  const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : "key-" + Date.now() + "-" + Math.random().toString(16).slice(2));
+
+  // The API has no unscoped account listing, so the console remembers what it opened.
+  const STORE = "ledger-demo-accounts";
+  let accounts = [];
+  try { accounts = JSON.parse(localStorage.getItem(STORE) || "[]"); } catch { accounts = []; }
+  const remember = () => { try { localStorage.setItem(STORE, JSON.stringify(accounts)); } catch { /* private mode */ } };
+
+  async function api(method, path, body, headers = {}) {
+    const response = await fetch(path, {
+      method,
+      headers: body ? { "Content-Type": "application/json", ...headers } : headers,
+      body: body ? JSON.stringify(body) : undefined
+    });
+    const text = await response.text();
+    let parsed = null;
+    try { parsed = text ? JSON.parse(text) : null; } catch { /* a non-JSON error page */ }
+    return { status: response.status, headers: response.headers, body: parsed, text };
+  }
+
+  const openAccount = (name, type, shardCount) =>
+    api("POST", "/v1/accounts", { name, type, currency: "USD", shardCount });
+
+  const postTransfer = (from, to, minor, key) =>
+    api("POST", "/v1/transfers",
+        { fromAccountId: from, toAccountId: to, amountMinor: minor, currency: "USD" },
+        { "Idempotency-Key": key });
+
+  // ---- rendering ----------------------------------------------------------
+
+  function renderAccounts() {
+    const panel = $("accounts");
+    if (!accounts.length) {
+      panel.innerHTML = '<p class="empty">No accounts yet.</p>';
+    } else {
+      panel.innerHTML = accounts.map((a) => `
+        <div class="account" data-id="${a.id}">
+          <div>
+            <div class="name">${escapeHtml(a.name)}
+              ${a.shardCount > 1 ? `<span class="tag shard">${a.shardCount} shards</span>` : ""}
+            </div>
+            <div class="meta">${a.type} · ${a.id.slice(0, 8)}…</div>
+          </div>
+          <div class="balance" data-balance>${money(a.balance ?? 0)}</div>
+        </div>`).join("");
+    }
+    for (const select of [$("from"), $("to"), $("stmtAccount")]) {
+      const previous = select.value;
+      select.innerHTML = accounts.map((a) => `<option value="${a.id}">${escapeHtml(a.name)}</option>`).join("");
+      if (accounts.some((a) => a.id === previous)) select.value = previous;
+    }
+    if (accounts.length >= 2 && !$("to").value) $("to").selectedIndex = 1;
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  async function refreshBalances() {
+    await Promise.all(accounts.map(async (account) => {
+      const response = await api("GET", "/v1/accounts/" + account.id);
+      if (response.status === 200 && response.body) {
+        const changed = account.balance !== response.body.balance;
+        account.balance = response.body.balance;
+        account.shardCount = response.body.shardCount;
+        if (changed) {
+          const cell = document.querySelector(`[data-id="${account.id}"] [data-balance]`);
+          if (cell) { cell.textContent = money(account.balance); cell.classList.remove("flash"); void cell.offsetWidth; cell.classList.add("flash"); }
+        }
+      }
+    }));
+    remember();
+    renderAccounts();
+  }
+
+  // ---- actions ------------------------------------------------------------
+
+  $("seed").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.textContent = "Setting up…";
+    try {
+      const wanted = [
+        ["Platform cash", "ASSET", 1],
+        ["Alice wallet", "LIABILITY", 1],
+        ["Bob wallet", "LIABILITY", 1],
+        ["Hot merchant", "LIABILITY", 8]
+      ];
+      const created = [];
+      for (const [name, type, shards] of wanted) {
+        const response = await openAccount(name, type, shards);
+        if (response.status !== 201) throw new Error(response.text);
+        created.push(response.body);
+      }
+      accounts = created.map((a) => ({ id: a.id, name: a.name, type: a.type, balance: a.balance, shardCount: a.shardCount }));
+      remember();
+      renderAccounts();
+      // Fund the two wallets so there is something to move around.
+      const cash = accounts[0].id;
+      await postTransfer(cash, accounts[1].id, 50000, uuid());
+      await postTransfer(cash, accounts[2].id, 20000, uuid());
+      await refreshBalances();
+    } catch (error) {
+      $("result").innerHTML = `<pre class="mono">Setup failed: ${escapeHtml(error.message)}</pre>`;
+    } finally {
+      button.disabled = false;
+      button.textContent = "Set up a demo ledger";
+    }
+  });
+
+  $("forget").addEventListener("click", () => {
+    accounts = [];
+    remember();
+    renderAccounts();
+    $("statement").innerHTML = '<p class="empty">Pick an account.</p>';
+  });
+
+  $("newkey").addEventListener("click", () => { $("key").value = uuid(); });
+
+  async function send() {
+    const from = $("from").value;
+    const to = $("to").value;
+    const dollars = Number($("amount").value);
+    if (!from || !to) return;
+    if (!Number.isFinite(dollars)) {
+      $("result").innerHTML = '<pre>Enter an amount in dollars, for example 25.00</pre>';
+      return;
+    }
+    const minor = Math.round(dollars * 100);
+    const key = $("key").value || uuid();
+    $("key").value = key;
+
+    const started = performance.now();
+    const response = await postTransfer(from, to, minor, key);
+    const took = Math.round(performance.now() - started);
+
+    const replayed = response.headers.get("Idempotent-Replayed") === "true";
+    let tag;
+    if (response.status === 201 && replayed) {
+      tag = '<span class="tag replayed">REPLAYED — stored answer returned, no money moved</span>';
+    } else if (response.status === 201) {
+      tag = '<span class="tag fresh">POSTED — money moved once</span>';
+    } else {
+      tag = `<span class="tag err">${response.status} ${escapeHtml(response.body?.code ?? "ERROR")}</span>`;
+    }
+    $("result").innerHTML = `<p style="margin:12px 0 0">${tag}
+        <span class="meta mono" style="color:var(--dim)"> ${took} ms</span></p>
+      <pre>${escapeHtml(JSON.stringify(response.body, null, 2))}</pre>`;
+
+    await refreshBalances();
+    loadStatement();
+  }
+
+  $("send").addEventListener("click", () => { $("key").value = uuid(); send(); });
+  $("again").addEventListener("click", send);
+
+  // ---- statement ----------------------------------------------------------
+
+  let lastStatementCount = -1;
+
+  async function loadStatement() {
+    const accountId = $("stmtAccount").value;
+    const panel = $("statement");
+    if (!accountId) { panel.innerHTML = '<p class="empty">Pick an account.</p>'; return; }
+    const response = await api("GET", `/v1/accounts/${accountId}/statement?limit=25`);
+    if (response.status !== 200) { panel.innerHTML = '<p class="empty">Could not load the statement.</p>'; return; }
+    const lines = response.body ?? [];
+    if (!lines.length) {
+      panel.innerHTML = '<p class="empty">Nothing here yet. After a transfer this fills in once the event has been through Kafka.</p>';
+      lastStatementCount = 0;
+      return;
+    }
+    const grew = lines.length > lastStatementCount && lastStatementCount >= 0;
+    lastStatementCount = lines.length;
+    panel.innerHTML = `<table>
+        <thead><tr><th>When</th><th>Counterparty</th><th style="text-align:right">Amount</th></tr></thead>
+        <tbody>${lines.map((line, index) => `
+          <tr class="${grew && index === 0 ? "flash" : ""}">
+            <td class="mono" style="color:var(--dim)">${new Date(line.postedAt).toLocaleTimeString()}</td>
+            <td class="mono">${line.counterpartyId ? line.counterpartyId.slice(0, 8) + "…" : "—"}</td>
+            <td class="amount ${line.direction === "DEBIT" ? "debit" : "credit"}">
+              ${line.direction === "DEBIT" ? "−" : "+"}${money(line.amountMinor)}
+            </td>
+          </tr>`).join("")}
+        </tbody></table>`;
+  }
+
+  $("stmtAccount").addEventListener("change", () => { lastStatementCount = -1; loadStatement(); });
+
+  // ---- invariants ---------------------------------------------------------
+
+  $("check").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const response = await api("POST", "/admin/invariants/check");
+    const report = response.body;
+    const ok = report?.holds === true;
+    $("invariants").innerHTML = `
+      <p style="margin:12px 0 0">
+        <span class="tag ${ok ? "fresh" : "err"}">${ok ? "THE LEDGER HOLDS" : "INVARIANT VIOLATED"}</span>
+      </p>
+      <table style="margin-top:10px"><tbody>
+        <tr><td>Accounts checked</td><td class="amount">${report?.accountsChecked ?? "—"}</td></tr>
+        <tr><td>Transactions</td><td class="amount">${report?.transactionsChecked ?? "—"}</td></tr>
+        <tr><td>Entries</td><td class="amount">${report?.entriesChecked ?? "—"}</td></tr>
+        <tr><td>Total debits</td><td class="amount">${money(report?.totalDebits ?? 0)}</td></tr>
+        <tr><td>Total credits</td><td class="amount">${money(report?.totalCredits ?? 0)}</td></tr>
+        <tr><td>Accounts with drift</td><td class="amount">${report?.driftedAccountCount ?? "—"}</td></tr>
+        <tr><td>Checked in</td><td class="amount">${report?.durationMillis ?? "—"} ms</td></tr>
+      </tbody></table>`;
+    button.disabled = false;
+  });
+
+  // ---- startup ------------------------------------------------------------
+
+  async function pollHealth() {
+    try {
+      const response = await api("GET", "/actuator/health");
+      const up = response.body?.status === "UP";
+      $("status").textContent = up ? "● service up" : "● service degraded";
+      $("status").style.color = up ? "var(--good)" : "var(--warn)";
+    } catch {
+      $("status").textContent = "● service unreachable";
+      $("status").style.color = "var(--bad)";
+    }
+  }
+
+  $("key").value = uuid();
+  renderAccounts();
+  pollHealth();
+  refreshBalances();
+  loadStatement();
+  setInterval(pollHealth, 10000);
+  // The statement is eventually consistent, so keep checking: that delay is the point.
+  setInterval(() => { if (accounts.length) { refreshBalances(); loadStatement(); } }, 2000);
+})();
+</script>
+</body>
+</html>
