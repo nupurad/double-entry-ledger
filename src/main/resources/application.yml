@@ -15,6 +15,16 @@ spring:
       # Fail fast: if Redis is slow or down, requests fall back to Postgres.
       timeout: 200ms
       connect-timeout: 500ms
+  kafka:
+    bootstrap-servers: localhost:9094
+    producer:
+      # Every replica must acknowledge, and the producer de-duplicates its own
+      # retries, so a broker-side retry cannot silently double an event.
+      acks: all
+      properties:
+        enable.idempotence: true
+    consumer:
+      auto-offset-reset: earliest
   threads:
     virtual:
       enabled: true
@@ -39,6 +49,14 @@ ledger:
     strategy: ATOMIC
     optimistic-max-attempts: 5
     optimistic-base-backoff: 2ms
+  outbox:
+    topic: ledger.transfers
+    partitions: 6
+    batch-size: 200
+    poll-interval-ms: 200
+    relay-enabled: true
+  statement:
+    consumer-group: ledger-statement
   idempotency:
     # How long Redis keeps a response for replay. Postgres keeps keys permanently for now.
     cache-ttl: 24h

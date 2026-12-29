@@ -15,7 +15,9 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
 
 /** Base class for tests that call the real HTTP API on a random port. */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "ledger.outbox.relay-enabled=false",
+        "spring.kafka.listener.auto-startup=false" })
 @Import(TestcontainersConfiguration.class)
 public abstract class ApiTest {
 

@@ -4,11 +4,11 @@ A payments ledger in Java 25 and Spring Boot 4: money moves only through
 balanced double-entry transactions, stays correct under heavy concurrency, and
 every claim is backed by a test or a benchmark.
 
-> **Status: Phase 4.** A correct, concurrency-safe ledger core (Phase 1),
-> idempotent transfers backed by Postgres and Redis (Phase 2), three
+> **Status: Phase 5, feature complete.** A correct, concurrency-safe ledger core
+> (Phase 1), idempotent transfers backed by Postgres and Redis (Phase 2), three
 > interchangeable locking strategies with load tests and dashboards (Phase 3),
-> and hot-account sharding plus a ledger-wide invariant checker (Phase 4).
-> Kafka comes next.
+> hot-account sharding and a ledger-wide invariant checker (Phase 4), and a
+> transactional outbox feeding Kafka and a statement read model (Phase 5).
 
 ## What it guarantees
 
@@ -23,6 +23,8 @@ every claim is backed by a test or a benchmark.
 | A retry gets exactly the first response | Response stored per key (successes and 4xx errors) and replayed byte for byte |
 | One busy account doesn't serialize everything | Its balance is split across N rows, so concurrent credits take different locks |
 | The whole ledger still adds up | `POST /admin/invariants/check` re-derives every balance from the entries in one consistent snapshot |
+| An event is never lost, and never announces a transfer that rolled back | The event is written to the outbox in the same transaction as the entries |
+| A redelivered event has no second effect | The consumer claims the event id in the same transaction as its own write |
 
 ## Design decisions
 
@@ -46,6 +48,13 @@ every claim is backed by a test or a benchmark.
   money the account holds. Everything else about the account is unchanged.
 - **The entries are the only source of truth.** Stored balances are a cache, and
   the invariant checker exists to prove the cache never silently diverges.
+- **Events go through an outbox, not a direct publish.** No transaction spans
+  Postgres and Kafka, so a transfer writes its events to a table alongside the
+  entries and a relay moves them afterwards. Delivery is at-least-once by
+  design, and consumers deduplicate.
+- **The event is a published contract, not the domain object.** `TransferPostedEvent`
+  is defined separately from the ledger's own records, so the schema can change
+  without breaking consumers.
 - **Money only enters through transactions.** Accounts open at zero. A top-up is
   a transfer from a platform cash account (an asset) to a customer wallet (a liability).
 
@@ -187,6 +196,57 @@ transfers/s:
 Every account's stored balance matched the sum of its entries, and the full
 check over 232,300 entries took under half a second.
 
+## Events and the read model
+
+A transfer has to update the ledger *and* tell other services about it, and no
+transaction spans Postgres and Kafka. Publishing before the commit would
+announce transfers that later roll back; publishing after it loses events when
+the process dies in between. So the ledger writes the event to an `outbox`
+table in the same transaction as the entries, and a relay moves it to Kafka
+afterwards.
+
+```
+POST /v1/transfers
+      │
+      ▼  one database transaction
+ ┌──────────────────────────────────────────┐
+ │ transactions + entries + balances        │
+ │ outbox rows (one per account involved)   │
+ └──────────────────────────────────────────┘
+      │  committed
+      ▼
+ OutboxRelay  ── SELECT … FOR UPDATE SKIP LOCKED ──▶ Kafka (keyed by account)
+      │  marks published_at after the broker acknowledges
+      ▼
+ StatementListener ──▶ StatementProjector ──▶ account_statement
+                       (claims event_id in the same transaction)
+```
+
+- **Events are keyed by account**, so everything about one account lands on one
+  partition and arrives in the order it was written. A transfer produces one
+  event per account involved.
+- **The relay waits for every broker acknowledgement** before marking a batch
+  published. If anything fails, the transaction rolls back and the rows are
+  retried on the next pass.
+- **Delivery is at-least-once, never at-most-once.** If Kafka acknowledges a
+  message and the commit then fails, the event is published again. That is why
+  `processed_events` exists: the consumer claims the event id in the same
+  transaction as its own write, so a duplicate has no second effect.
+- **Published rows are kept**, not deleted, as a record of what was sent and
+  when. The partial index means the relay only ever scans rows still waiting —
+  on a table of 200,000 rows the index covering the unpublished ones is 16 kB.
+
+The statement read model is what the events are for. It answers "what happened
+on my account, and who was on the other side", which the ledger tables cannot
+do without joining both legs of every transaction:
+
+```bash
+curl -s localhost:8080/v1/accounts/<id>/statement | python3 -m json.tool
+```
+
+In production this projection would belong to a separate service with its own
+database; here it shares one so the whole thing runs with `docker compose up`.
+
 ## Benchmarks
 
 ```bash
@@ -269,7 +329,7 @@ Requirements: Java 25 and Docker Desktop.
 
 ```bash
 ./mvnw verify                 # build and run all tests (Testcontainers starts Postgres)
-docker compose up -d          # Postgres :5433, Redis :6380, Prometheus :9090, Grafana :3000
+docker compose up -d          # Postgres :5433, Redis :6380, Kafka :9094, Prometheus :9090, Grafana :3000
 ./mvnw spring-boot:run        # start the API on http://localhost:8080
 ```
 
@@ -300,6 +360,7 @@ curl -s localhost:8080/v1/accounts/<alice-id>
 | `POST` | `/v1/accounts/{id}/shards` | Split a hot account's balance across N rows |
 | `POST` | `/v1/transfers` | Move money: debit `fromAccountId`, credit `toAccountId`. Requires `Idempotency-Key` |
 | `GET` | `/v1/transfers/{id}` | A transfer and its entries |
+| `GET` | `/v1/accounts/{id}/statement` | Statement feed from the read model, newest first |
 | `POST` | `/admin/invariants/check` | Re-derive every balance from the entries; 200 if the ledger holds, 409 if not |
 | `GET` | `/actuator/health` | Health check |
 | `GET` | `/actuator/prometheus` | Metrics for Prometheus |
@@ -318,6 +379,8 @@ src/main/java/com/nupurad/ledger
 ├── account/    accounts: API, service, repository
 ├── idempotency/ Idempotency-Key handling: Postgres record, Redis cache, replay
 ├── invariant/  the ledger-wide correctness check
+├── outbox/     transactional outbox: events and the Kafka relay
+├── statement/  the read model built from those events
 ├── ledger/     LedgerPoster (the only way money moves), entries, transactions
 ├── transfer/   transfer API on top of the ledger
 └── common/     error handling

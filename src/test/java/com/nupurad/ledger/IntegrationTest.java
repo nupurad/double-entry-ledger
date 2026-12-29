@@ -15,8 +15,16 @@ import com.nupurad.ledger.ledger.PostedTransaction;
 import com.nupurad.ledger.transfer.TransferRequest;
 import com.nupurad.ledger.transfer.TransferService;
 
-/** Shared setup and helpers for tests that call the services directly. */
-@SpringBootTest
+/**
+ * Shared setup and helpers for tests that call the services directly.
+ *
+ * <p>The relay and the Kafka listener are off here, so these tests need no
+ * broker and queued events stay in the outbox where they can be asserted on.
+ * {@code EventPipelineTest} turns both back on with a real Kafka.
+ */
+@SpringBootTest(properties = {
+        "ledger.outbox.relay-enabled=false",
+        "spring.kafka.listener.auto-startup=false" })
 @Import(TestcontainersConfiguration.class)
 public abstract class IntegrationTest {
 

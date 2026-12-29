@@ -195,3 +195,41 @@ The ledger must satisfy all four of these at every moment, and
 
 *Enforced in:* `InvariantChecker`. Verified by `InvariantCheckerTest`, which also stages corruption
 behind the application's back to prove each rule fires.
+
+## 12. Telling other services (the outbox)
+
+A transfer must update the ledger and announce itself, and no transaction spans Postgres and
+Kafka. Both orderings of a direct publish are wrong: publish-then-commit can announce a transfer
+that rolls back, and commit-then-publish loses the event if the process dies in between.
+
+- The event is written to the `outbox` table **in the same transaction as the entries**. They
+  commit together or not at all.
+- A transfer produces **one event per account involved**, netted across that account's postings,
+  carrying the whole transaction. Consumers never call back into the ledger.
+- `TransferPostedEvent` is a published contract, defined separately from the ledger's own records,
+  so the database schema can change without breaking consumers.
+- The relay claims a batch with `FOR UPDATE SKIP LOCKED`, publishes it, waits for every broker
+  acknowledgement, marks the rows published and commits. Any failure rolls the batch back and the
+  next pass retries it. `SKIP LOCKED` is what makes a second relay instance safe during a deploy.
+- Messages are **keyed by account id**, so all events for one account land on one partition and
+  arrive in the order they were written.
+- Published rows are kept, not deleted. A partial index on the unpublished rows keeps the relay's
+  poll cheap however long the history grows.
+
+*Enforced in:* `OutboxWriter`, `OutboxRepository` and `OutboxRelay`. Verified by `OutboxWriteTest`
+and `EventPipelineTest`.
+
+## 13. Consuming events exactly once
+
+Delivery is **at-least-once**: if Kafka acknowledges a message and the relay's commit then fails,
+the event is published again. Consumers must therefore be safe to run twice on the same event.
+
+- A consumer claims the event in `processed_events` (keyed by consumer and event id) **in the same
+  transaction as its own write**. Either both land or neither does.
+- A redelivered event finds the id already claimed and does nothing.
+- This turns at-least-once delivery into exactly-once *effects*, which is the only guarantee worth
+  claiming: exactly-once delivery is not something a broker can offer end to end.
+- The projection logic is kept separate from the Kafka listener, so it can be tested without a
+  broker.
+
+*Enforced in:* `StatementProjector`. Verified by `StatementProjectorTest` and `EventPipelineTest`.
