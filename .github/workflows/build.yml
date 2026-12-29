@@ -1,0 +1,44 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A new push to the same branch cancels the run already in flight.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build and test
+    runs-on: ubuntu-latest
+    # Every test runs against real Postgres, Redis and Kafka containers, so this
+    # is slower than a unit-test-only build. Testcontainers uses the Docker
+    # daemon that GitHub's Ubuntu runners already provide.
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Build and run every test
+        run: ./mvnw --batch-mode --no-transfer-progress verify
+
+      - name: Check the load tests still compile
+        run: ./mvnw --batch-mode --no-transfer-progress -f load-tests/pom.xml test-compile
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
+          retention-days: 7

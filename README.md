@@ -1,14 +1,145 @@
 # Double-Entry Ledger
 
-A payments ledger in Java 25 and Spring Boot 4: money moves only through
-balanced double-entry transactions, stays correct under heavy concurrency, and
-every claim is backed by a test or a benchmark.
+[![build](https://github.com/nupurad/double-entry-ledger/actions/workflows/build.yml/badge.svg)](https://github.com/nupurad/double-entry-ledger/actions/workflows/build.yml)
 
-> **Status: Phase 5, feature complete.** A correct, concurrency-safe ledger core
-> (Phase 1), idempotent transfers backed by Postgres and Redis (Phase 2), three
-> interchangeable locking strategies with load tests and dashboards (Phase 3),
-> hot-account sharding and a ledger-wide invariant checker (Phase 4), and a
-> transactional outbox feeding Kafka and a statement read model (Phase 5).
+A payments ledger in Java 25 and Spring Boot 4. Money moves only through
+balanced double-entry transactions, stays correct under heavy concurrency, and
+every claim below is backed by a test or a benchmark you can re-run.
+
+## What it proves
+
+| | |
+| --- | --- |
+| **Correct under load** | 115,150 transfers, zero errors, zero balance drift — every balance re-derived from 232,300 entries in **371 ms** |
+| **Hot accounts solved, and measured** | With all traffic on one merchant: **19.5% errors to zero**, throughput 2.1x, median latency **7.2 s to 2 ms** |
+| **Locking strategy chosen on evidence** | Three interchangeable strategies benchmarked; under contention p99 ranges from **129 ms to 1,472 ms** depending which one runs |
+| **Events that can't be lost or doubled** | Transactional outbox to Kafka, at-least-once delivery, exactly-once effects |
+| **Everything measured** | 15 benchmark runs in [`docs/benchmarks/results.csv`](docs/benchmarks/results.csv) |
+| **Everything tested** | 54 tests against real Postgres, Redis and Kafka via Testcontainers |
+
+Why each design decision was taken, what it was weighed against, and what the
+measurements said: **[docs/design-decisions.md](docs/design-decisions.md)**.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    client([Client])
+
+    subgraph service["Ledger service"]
+        direction TB
+        api["Transfer API<br/>idempotency, validation"]
+        poster["LedgerPoster<br/>the only way money moves"]
+        relay["Outbox relay"]
+        listener["Statement listener"]
+        api --> poster
+    end
+
+    pg[("PostgreSQL<br/>accounts · entries · outbox<br/>idempotency_keys")]
+    redis[("Redis<br/>replay cache")]
+    kafka{"Kafka<br/>ledger.transfers"}
+    grafana["Prometheus → Grafana"]
+
+    client -->|"POST /v1/transfers"| api
+    api -.->|"fast replay"| redis
+    poster ==>|"one transaction:<br/>entries, balances, events"| pg
+    relay -->|"poll SKIP LOCKED"| pg
+    relay -->|"keyed by account"| kafka
+    kafka --> listener
+    listener -->|"dedupe, then project"| pg
+    service -.->|"metrics"| grafana
+```
+
+Postgres is the only thing on the commit path. Redis just makes retries faster,
+and Kafka is fed from the outbox *after* the commit — so a crash can never leave
+a transfer half-done or an event without its transfer.
+
+## Run it
+
+Requirements: Java 25 and Docker Desktop.
+
+```bash
+./mvnw verify                 # build and run all tests (Testcontainers starts Postgres)
+docker compose up -d          # Postgres :5433, Redis :6380, Kafka :9094, Prometheus :9090, Grafana :3000
+./mvnw spring-boot:run        # start the API on http://localhost:8080
+```
+
+### Try the API
+
+```bash
+# Open a platform cash account and two customer wallets
+curl -s -X POST localhost:8080/v1/accounts -H 'Content-Type: application/json' \
+  -d '{"name":"Platform cash","type":"ASSET","currency":"USD"}'
+curl -s -X POST localhost:8080/v1/accounts -H 'Content-Type: application/json' \
+  -d '{"name":"Alice wallet","type":"LIABILITY","currency":"USD"}'
+
+# Top up Alice with $100.00 (10000 cents). Every transfer needs an Idempotency-Key.
+curl -s -X POST localhost:8080/v1/transfers -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: topup-alice-001' \
+  -d '{"fromAccountId":"<cash-id>","toAccountId":"<alice-id>","amountMinor":10000,"currency":"USD"}'
+
+# Run the same command again: same response, header "Idempotent-Replayed: true",
+# and Alice is still credited only once.
+
+curl -s localhost:8080/v1/accounts/<alice-id>
+```
+
+## API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/v1/accounts` | Open an account |
+| `GET` | `/v1/accounts/{id}` | Account details and balance |
+| `POST` | `/v1/accounts/{id}/shards` | Split a hot account's balance across N rows |
+| `POST` | `/v1/transfers` | Move money: debit `fromAccountId`, credit `toAccountId`. Requires `Idempotency-Key` |
+| `GET` | `/v1/transfers/{id}` | A transfer and its entries |
+| `GET` | `/v1/accounts/{id}/statement` | Statement feed from the read model, newest first |
+| `POST` | `/admin/invariants/check` | Re-derive every balance from the entries; 200 if the ledger holds, 409 if not |
+| `GET` | `/actuator/health` | Health check |
+| `GET` | `/actuator/prometheus` | Metrics for Prometheus |
+
+Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem responses
+with a machine-readable `code`: `INSUFFICIENT_FUNDS`, `CURRENCY_MISMATCH`,
+`SAME_ACCOUNT`, `ACCOUNT_NOT_FOUND`, `TRANSACTION_NOT_FOUND`,
+`VALIDATION_FAILED`, `MALFORMED_REQUEST`, `IDEMPOTENCY_KEY_REQUIRED`,
+`INVALID_IDEMPOTENCY_KEY`, `IDEMPOTENCY_KEY_REUSED`, `ACCOUNT_ALREADY_SHARDED`, and `CONCURRENCY_CONFLICT`
+(503 with `Retry-After`; safe to retry with the same key).
+
+## How a transfer works
+
+The whole design rests on one transaction boundary. The idempotency key, the
+journal entries, the balance updates and the outbox event all commit together,
+or none of them do.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant A as Transfer API
+    participant I as IdempotencyService
+    participant L as LedgerPoster
+    participant P as PostgreSQL
+    participant R as Redis
+
+    C->>A: POST /v1/transfers (Idempotency-Key)
+    A->>I: execute(key, request)
+    I->>R: seen this key before?
+    R-->>I: miss
+    rect rgb(237, 246, 255)
+        Note over I,P: one database transaction
+        I->>P: claim the key (unique index)
+        Note over I,L: the transfer runs in a savepoint,<br/>so a 422 still stores its answer
+        L->>P: transaction header + immutable entries
+        L->>P: outbox event per account
+        L->>P: balance updates, in account-id order
+        I->>P: store the response for this key
+    end
+    I->>R: cache the response
+    A-->>C: 201 Created
+```
+
+A retry with the same key never reaches the ledger at all: it is answered from
+the stored response, byte for byte, with an `Idempotent-Replayed: true` header.
 
 ## What it guarantees
 
@@ -27,6 +158,11 @@ every claim is backed by a test or a benchmark.
 | A redelivered event has no second effect | The consumer claims the event id in the same transaction as its own write |
 
 ## Design decisions
+
+The short version. Each of these is written up properly — alternatives
+considered, and the measurement behind the choice — in
+[docs/design-decisions.md](docs/design-decisions.md), along with the known
+limitations.
 
 - **Debit/credit entries with account types.** Each entry has a direction and a
   positive amount. Assets and expenses grow with debits; liabilities, equity and
@@ -323,55 +459,6 @@ ACCOUNTS=10 TARGET_RPS=300 ./scripts/benchmark.sh      # contention below capaci
 ACCOUNTS=10 ./scripts/benchmark.sh                     # overload
 ```
 
-## Run it
-
-Requirements: Java 25 and Docker Desktop.
-
-```bash
-./mvnw verify                 # build and run all tests (Testcontainers starts Postgres)
-docker compose up -d          # Postgres :5433, Redis :6380, Kafka :9094, Prometheus :9090, Grafana :3000
-./mvnw spring-boot:run        # start the API on http://localhost:8080
-```
-
-### Try the API
-
-```bash
-# Open a platform cash account and two customer wallets
-curl -s -X POST localhost:8080/v1/accounts -H 'Content-Type: application/json' \
-  -d '{"name":"Platform cash","type":"ASSET","currency":"USD"}'
-curl -s -X POST localhost:8080/v1/accounts -H 'Content-Type: application/json' \
-  -d '{"name":"Alice wallet","type":"LIABILITY","currency":"USD"}'
-
-# Top up Alice with $100.00 (10000 cents). Every transfer needs an Idempotency-Key.
-curl -s -X POST localhost:8080/v1/transfers -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: topup-alice-001' \
-  -d '{"fromAccountId":"<cash-id>","toAccountId":"<alice-id>","amountMinor":10000,"currency":"USD"}'
-
-# Run the same command again: same response, header "Idempotent-Replayed: true",
-# and Alice is still credited only once.
-
-curl -s localhost:8080/v1/accounts/<alice-id>
-```
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `POST` | `/v1/accounts` | Open an account |
-| `GET` | `/v1/accounts/{id}` | Account details and balance |
-| `POST` | `/v1/accounts/{id}/shards` | Split a hot account's balance across N rows |
-| `POST` | `/v1/transfers` | Move money: debit `fromAccountId`, credit `toAccountId`. Requires `Idempotency-Key` |
-| `GET` | `/v1/transfers/{id}` | A transfer and its entries |
-| `GET` | `/v1/accounts/{id}/statement` | Statement feed from the read model, newest first |
-| `POST` | `/admin/invariants/check` | Re-derive every balance from the entries; 200 if the ledger holds, 409 if not |
-| `GET` | `/actuator/health` | Health check |
-| `GET` | `/actuator/prometheus` | Metrics for Prometheus |
-
-Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem responses
-with a machine-readable `code`: `INSUFFICIENT_FUNDS`, `CURRENCY_MISMATCH`,
-`SAME_ACCOUNT`, `ACCOUNT_NOT_FOUND`, `TRANSACTION_NOT_FOUND`,
-`VALIDATION_FAILED`, `MALFORMED_REQUEST`, `IDEMPOTENCY_KEY_REQUIRED`,
-`INVALID_IDEMPOTENCY_KEY`, `IDEMPOTENCY_KEY_REUSED`, `ACCOUNT_ALREADY_SHARDED`, and `CONCURRENCY_CONFLICT`
-(503 with `Retry-After`; safe to retry with the same key).
-
 ## Project layout
 
 ```
@@ -390,5 +477,7 @@ observability/                     Prometheus config and the Grafana dashboard
 scripts/benchmark.sh               Benchmarks every strategy on a fresh database
 scripts/hot-account-benchmark.sh   Measures hot-account sharding, before and after
 scripts/invariant-run.sh           Large transfer run, then the invariant check
+docs/design-decisions.md           Why each choice was made, and what it was weighed against
 docs/benchmarks/                   Benchmark results (results.csv) and the exporter
+.github/workflows/build.yml        CI: every test on every push and pull request
 ```
