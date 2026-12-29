@@ -108,3 +108,27 @@ Rejected transfers:
   latest committed balance, so concurrent debits cannot overdraw an account.
 
 *Enforced in:* `LedgerPoster`. Verified by `ConcurrentTransfersTest`.
+
+## 9. Idempotency (safe retries)
+
+Every `POST /v1/transfers` must carry an `Idempotency-Key` header: 1 to 255 visible ASCII
+characters, no spaces. Clients generate one key (for example a UUID) per intended transfer and
+reuse it on every retry of that transfer.
+
+| Situation | Result |
+| --- | --- |
+| New key | The transfer runs; its response is stored with the key |
+| Same key, same body | The stored response is returned unchanged, with `Idempotent-Replayed: true`. No money moves |
+| Same key, different body | `422 IDEMPOTENCY_KEY_REUSED`. Nothing is stored or moved |
+| First attempt failed with a business error (4xx) | The same error is replayed, even if a retry would now succeed. Use a new key for a new attempt |
+| Request invalid before it runs (400 validation, malformed JSON, missing key) | Nothing is stored; fix the request and send it again |
+| Server error (5xx) | Nothing is stored; the retry runs again |
+| Two requests with the same key at the same moment | The second waits for the first to finish, then gets its response |
+
+The request body is compared as a SHA-256 hash of its JSON form.
+
+*Enforced in:* `IdempotencyService`. The key row is claimed in the same database transaction as
+the transfer, and the transfer runs inside a savepoint. Postgres's primary key on
+`idempotency_keys` makes a concurrent duplicate wait, then replay. Redis keeps a copy of each
+completed response for 24 hours for fast replays; Postgres keeps keys permanently and is the
+source of truth, so Redis being empty or unavailable never changes the outcome.

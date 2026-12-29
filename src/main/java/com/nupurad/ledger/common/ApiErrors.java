@@ -10,10 +10,14 @@ import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingRequestHeaderException;
+import org.springframework.web.bind.ServletRequestBindingException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
+
+import com.nupurad.ledger.idempotency.IdempotencyService;
 
 /**
  * Turns exceptions into RFC 9457 problem responses, each with a "code"
@@ -22,12 +26,17 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExcep
 @RestControllerAdvice
 public class ApiErrors extends ResponseEntityExceptionHandler {
 
-    @ExceptionHandler(ApiException.class)
-    ProblemDetail handleApiException(ApiException ex) {
+    /** The problem body for a business error. Also used to store errors for idempotent replay. */
+    public static ProblemDetail toProblemDetail(ApiException ex) {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(ex.status(), ex.getMessage());
         problem.setTitle(ex.status().getReasonPhrase());
         problem.setProperty("code", ex.code());
         return problem;
+    }
+
+    @ExceptionHandler(ApiException.class)
+    ProblemDetail handleApiException(ApiException ex) {
+        return toProblemDetail(ex);
     }
 
     @Override
@@ -41,6 +50,18 @@ public class ApiErrors extends ResponseEntityExceptionHandler {
                         "message", Objects.requireNonNullElse(error.getDefaultMessage(), "is invalid")))
                 .toList();
         problem.setProperty("errors", errors);
+        return handleExceptionInternal(ex, problem, headers, status, request);
+    }
+
+    @Override
+    protected ResponseEntity<Object> handleServletRequestBindingException(ServletRequestBindingException ex,
+            HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        ProblemDetail problem = ex.getBody();
+        if (ex instanceof MissingRequestHeaderException missing
+                && IdempotencyService.HEADER.equalsIgnoreCase(missing.getHeaderName())) {
+            problem.setDetail("Money-moving requests need an Idempotency-Key header so retries are safe");
+            problem.setProperty("code", "IDEMPOTENCY_KEY_REQUIRED");
+        }
         return handleExceptionInternal(ex, problem, headers, status, request);
     }
 
