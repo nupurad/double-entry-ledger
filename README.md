@@ -6,6 +6,14 @@ A payments ledger in Java 25 and Spring Boot 4. Money moves only through
 balanced double-entry transactions, stays correct under heavy concurrency, and
 every claim below is backed by a test or a benchmark you can re-run.
 
+![The demo console: accounts with live balances, a posted transfer with its full JSON response, and panels for the Kafka-backed statement and the invariant check](docs/images/demo-console.png)
+
+The service ships with a demo console at `http://localhost:8080` that makes the
+backend visible: retry a transfer with the same Idempotency-Key and watch the
+identical response come back with no money moving, watch a statement line
+arrive a second later once its event has been through Kafka, and re-derive
+every balance from the entries on demand.
+
 ## What it proves
 
 | | |
@@ -63,6 +71,15 @@ Requirements: Java 25 and Docker Desktop.
 docker compose up -d          # Postgres :5433, Redis :6380, Kafka :9094, Prometheus :9090, Grafana :3000
 ./mvnw spring-boot:run        # start the API on http://localhost:8080
 ```
+
+Then open **<http://localhost:8080>** for the demo console: press *Set up a demo
+ledger* and you have four funded accounts to move money between. It is one
+static page with no build step, and it exists to make the backend visible —
+send a transfer, press *Send again with the same key* and watch the identical
+response come back marked `REPLAYED` with no money moving; watch a statement
+line appear a second later once the event has been through the outbox, Kafka
+and the projection; run the invariant check and see every balance re-derived
+from the entries.
 
 ### Try the API
 
@@ -472,6 +489,7 @@ src/main/java/com/nupurad/ledger
 ├── transfer/   transfer API on top of the ledger
 └── common/     error handling
 src/main/resources/db/migration   Flyway SQL migrations
+src/main/resources/static          the demo console (one static page, no build step)
 load-tests/                        Gatling load tests (standalone Maven project)
 observability/                     Prometheus config and the Grafana dashboard
 scripts/benchmark.sh               Benchmarks every strategy on a fresh database
