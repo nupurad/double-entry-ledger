@@ -98,30 +98,53 @@ STRATEGY=PESSIMISTIC HOT_RATIO=1.0 TARGET_RPS=800 \
   ./scripts/hot-account-benchmark.sh                                # longer lock hold, all traffic on one account
 ```
 
-### Results: sharding only pays when the row is actually the bottleneck
+### Results
 
-MacBook Air M4 (16 GB), ATOMIC strategy, 1,000 paying wallets, 80% of transfers
-crediting one merchant, ramping to 500/s then holding 60 s.
+Two runs, because the first one is the more useful lesson.
 
-| Merchant layout | Sent | Errors | p50 | p95 | p99 | Max |
+**At moderate load, sharding changed nothing.** ATOMIC strategy, 1,000 paying
+wallets, 80% of transfers crediting one merchant, ramping to 500/s then holding
+60 s:
+
+| Merchant layout | Completed | Errors | p50 | p95 | p99 | Max |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 row | 37,650 | 0 | 2 | 3 | 52 | 693 |
 | 16 shards | 37,650 | 0 | 2 | 4 | 58 | 453 |
 
-**Sharding changed nothing here, and that is the point.** About 335 writes/s
-landed on the merchant's row. Under ATOMIC the row is locked for one statement
-plus the commit, on the order of a millisecond, so one row absorbs far more
-than that. The row was never the bottleneck, so splitting it had nothing to fix
-— the small p99 difference is run-to-run noise.
+About 335 writes/s landed on the merchant's row. Under ATOMIC that row is locked
+for one statement plus the commit, on the order of a millisecond, so one row
+absorbs far more than that. The row was never the bottleneck, and the small p99
+difference is run-to-run noise.
 
-Sharding earns its keep when the lock is held longer or the rate is higher:
-under PESSIMISTIC the row stays locked across a round trip to the application,
-and the overload runs in the benchmarks below show what a contended row costs
-once it does saturate. The lesson is the ordinary one: measure first, and keep
-the optimization behind a flag so it can be turned on for the accounts that
-need it.
+**Once the row really is the bottleneck, sharding is the difference between
+collapsing and working.** PESSIMISTIC strategy, which holds the row lock across
+a round trip to the application, with 100% of transfers crediting the merchant,
+ramping to 800/s then holding 60 s:
 
-Both runs passed the invariant check afterwards (`"holds": true`, zero drift).
+| Merchant layout | Completed | Errors | Throughput | p50 | p95 | p99 | Max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 row | 48,417 | 11,733 (19.5%) | 323/s | 7,227 | 24,983 | 26,698 | 60,002 |
+| 16 shards | 60,150 | **0** | **668/s** | **2** | **10** | **232** | 761 |
+
+Same code, same load, one configuration value apart:
+
+- **Errors: 19.5% → 0.** Unsharded, requests queued on the single row until the
+  connection pool and then the server's accept queue overflowed.
+- **Throughput: 2.1x** (323 → 668 successful transfers/s).
+- **Median latency: 7.2 seconds → 2 milliseconds.** The p99 fell from 26.7 s to
+  232 ms, and the worst request from a 60 s timeout to 761 ms.
+- Unsharded, only 26% of requests finished under 800 ms. Sharded, **100%** did.
+
+Both runs passed the invariant check afterwards (`"holds": true`, zero drift
+across 122,300 entries), so the faster configuration is not trading correctness
+for speed.
+
+**The takeaway for the design:** sharding is not a free upgrade, it is a tool for
+a specific problem. It costs an extra table, a one-way migration step, and a
+more complicated debit path, and at moderate load it buys nothing. That is why
+it is opt-in per account rather than the default — and why the lock strategy
+matters so much: ATOMIC's short lock hold raises the load a single row can take
+before any of this is needed.
 
 ## Proving the books add up
 

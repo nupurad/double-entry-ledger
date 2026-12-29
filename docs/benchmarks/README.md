@@ -13,11 +13,21 @@ throughput: the load generator and the service share CPU.
 
 | Column | Meaning |
 | --- | --- |
+| `scenario` | `uniform` (transfers between random wallets) or `hot` (most or all transfers credit one merchant) |
 | `strategy` | `ledger.concurrency.strategy` for the run |
 | `wallets` | Accounts transfers were spread across; fewer means more contention |
+| `merchant_shards` | Rows the hot merchant's balance was split across; 1 means unsharded |
+| `hot_ratio` | Share of transfers crediting the merchant, in `hot` runs |
 | `target_rps` | Transfers per second during the hold phase |
 | `requests` / `ok` / `errors` | Totals; an error is any response that wasn't `201` |
 | `p50_ms` … `max_ms` | End-to-end latency, including the ramp-up |
+
+`wallets` and `hot_ratio` are blank for runs made before the scripts recorded
+them; those used the defaults (1,000 wallets, 80% hot).
+
+The exporter cross-checks each run's description against the simulation that
+actually produced it and skips any that disagree, so a mislabelled run cannot
+end up in the results.
 
 Latency percentiles cover the whole run, ramp included, so they are slightly
 pessimistic compared with steady-state numbers.
@@ -25,6 +35,7 @@ pessimistic compared with steady-state numbers.
 To regenerate after new runs:
 
 ```bash
-ACCOUNTS=10 TARGET_RPS=300 ./scripts/benchmark.sh
+ACCOUNTS=10 TARGET_RPS=300 ./scripts/benchmark.sh      # strategy comparison
+./scripts/hot-account-benchmark.sh                     # hot-account sharding
 python3 docs/benchmarks/export.py
 ```

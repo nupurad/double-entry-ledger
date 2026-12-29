@@ -46,7 +46,7 @@ for SHARDS in $SHARD_COUNTS; do
 
   MERCHANT_SHARDS="$SHARDS" ./mvnw -q -f load-tests/pom.xml gatling:test \
     -Dgatling.simulationClass=com.nupurad.ledger.load.HotMerchantSimulation \
-    -Dgatling.runDescription="HOT $STRATEGY, $SHARDS shards, $TARGET_RPS rps" \
+    -Dgatling.runDescription="HOT $STRATEGY, $SHARDS shards, $TARGET_RPS rps, $ACCOUNTS wallets, hot=$HOT_RATIO" \
     -Dgatling.failOnError=false || true
 
   echo "--- invariant check after the run:"
